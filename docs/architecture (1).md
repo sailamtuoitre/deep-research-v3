@@ -39,51 +39,34 @@ API có thể gọi trực tiếp use case CRUD; không bắt buộc đi qua wor
 
 ## 3. Cấu trúc thư mục
 
+Xem [cây thư mục trong bản đồ codebase](codebase.md#2-cây-thư-mục-dự-kiến) và [trạng thái checkout](codebase.md#1-trạng-thái-checkout-khi-soạn-tài-liệu).
+
+- Mỗi module nghiệp vụ là một package trực tiếp dưới `backend/app/`, ví dụ `module_runs/` và `module_search/`. Dùng dấu gạch dưới để import được bằng cú pháp Python, ví dụ `from app.module_runs.models import ResearchRun`. `backend/app/workflow/` điều phối use case giữa các module.
+- `backend/app/main.py` đăng ký router tại `backend/app/api/v1/router.py`. Các thư mục dùng chung là `core/`, `db/` và `shared/` dưới `backend/app/`.
+- `backend/tests/` chứa unit, integration và e2e test. [Thiết kế schema](schemas.md#1-quy-ước-dữ-liệu) mô tả vị trí ORM model, DTO và workflow state.
+
+### Thư mục migration Alembic
+
+`backend/alembic.ini` cấu hình `script_location = %(here)s/app/alembic`. Alembic có thư mục riêng ngang hàng với `db/` và các package nghiệp vụ trong `backend/app/`.
+
 ```text
-app/
-├── main.py
-├── core/
-│   ├── config.py
-│   ├── exceptions.py
-│   ├── logging.py
-│   └── security.py
-├── db/
-│   ├── base.py
-│   └── session.py
-├── shared/
-│   ├── llm.py
-│   ├── events.py
-│   └── types.py
-├── modules/
-│   ├── runs/
-│   ├── planning/
-│   ├── search/
-│   ├── screening/
-│   ├── reading/
-│   ├── gap_check/
-│   ├── approval/
-│   ├── synthesis/
-│   ├── study_design/
-│   └── report/
-├── workflow/
-│   ├── graph.py
-│   ├── state.py
-│   ├── nodes.py
-│   └── transitions.py
-└── api/v1/router.py
-alembic/
-tests/
-├── unit/
-├── integration/
-└── e2e/
-pyproject.toml
-.env.example
+backend/
+├── alembic.ini
+└── app/
+    ├── alembic/
+    │   ├── env.py
+    │   ├── script.py.mako
+    │   └── versions/
+    ├── db/
+    └── module_runs/    (dự kiến)
 ```
+
+`alembic/versions/` lưu các thay đổi schema theo revision. `db/` giữ declarative base và là nơi cấu hình session. ORM model của từng module sẽ nằm trong `module_<tên>/models.py`.
 
 ### Module template
 
 ```text
-search/
+module_search/
 ├── __init__.py
 ├── domain.py          # Entity, value object, invariant
 ├── service.py         # Application use cases

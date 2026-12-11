@@ -6,32 +6,39 @@
 
 | Đường dẫn | Nội dung kiểm tra được |
 |---|---|
-| [compose.yaml](compose.yaml) | Định nghĩa PostgreSQL 17, database `deep_research`, cổng host mặc định `5433` và volume dữ liệu. |
-| [backend/pyproject.toml](backend/pyproject.toml) | Khai báo Python >= 3.11, FastAPI, Uvicorn, SQLAlchemy, Psycopg và Alembic. |
-| [backend/uv.lock](backend/uv.lock) và [backend/.python-version](backend/.python-version) | Lockfile của uv và mốc Python 3.11 dùng khi phát triển. |
-| `backend/app/` | Thư mục đang trống tại thời điểm kiểm tra. App entry point, các module, migration, workflow và test bên dưới là cấu trúc dự kiến. |
+| [compose.yaml](../compose.yaml) | Định nghĩa PostgreSQL 17, database `deep_research`, cổng host mặc định `5433` và volume dữ liệu. |
+| [backend/pyproject.toml](../backend/pyproject.toml) | Khai báo Python >= 3.11, FastAPI, Uvicorn, SQLAlchemy, Psycopg và Alembic. |
+| [backend/uv.lock](../backend/uv.lock) và [backend/.python-version](../backend/.python-version) | Lockfile của uv và mốc Python 3.11 dùng khi phát triển. |
+| [backend/alembic.ini](../backend/alembic.ini) | Trỏ đến `backend/app/alembic/`, nơi đặt `env.py`, template revision và các revision trong `versions/`. |
+| `backend/app/db/` | Đã có `base.py` và `session.py`. Cấu hình session và tích hợp migration thuộc Phase 0. |
 
 Kiểm chứng kết nối DB, migration và health endpoint là điều kiện hoàn thành Phase 0.
 
 ## 2. Cây thư mục dự kiến
 
+Cây này kết hợp đường dẫn đã có ở mục 1 với cấu trúc đích. Entry point FastAPI, các module nghiệp vụ, workflow và test là phần dự kiến.
+
 ```text
 deep-research-v3/
 ├── compose.yaml
-├── architecture (1).md
-├── schemas.md
-├── codebase.md
+├── docs/
+│   ├── architecture (1).md
+│   ├── codebase.md
+│   └── schemas.md
 └── backend/
+    ├── README.md
+    ├── .python-version
     ├── pyproject.toml
     ├── uv.lock
     ├── .env.example
     ├── alembic.ini
-    ├── alembic/
-    │   ├── env.py
-    │   └── versions/
     ├── app/
     │   ├── __init__.py
     │   ├── main.py
+    │   ├── alembic/
+    │   │   ├── env.py
+    │   │   ├── script.py.mako
+    │   │   └── versions/
     │   ├── core/
     │   │   ├── config.py
     │   │   ├── exceptions.py
@@ -45,17 +52,16 @@ deep-research-v3/
     │   │   ├── events.py
     │   │   └── types.py
     │   ├── api/v1/router.py
-    │   ├── modules/
-    │   │   ├── runs/
-    │   │   ├── planning/
-    │   │   ├── search/
-    │   │   ├── screening/
-    │   │   ├── reading/
-    │   │   ├── gap_check/
-    │   │   ├── approval/
-    │   │   ├── synthesis/
-    │   │   ├── report/
-    │   │   └── study_design/
+    │   ├── module_runs/
+    │   ├── module_planning/
+    │   ├── module_search/
+    │   ├── module_screening/
+    │   ├── module_reading/
+    │   ├── module_gap_check/
+    │   ├── module_approval/
+    │   ├── module_synthesis/
+    │   ├── module_report/
+    │   ├── module_study_design/
     │   └── workflow/
     │       ├── graph.py
     │       ├── state.py
@@ -69,7 +75,9 @@ deep-research-v3/
 
 `main.py` lắp ráp ứng dụng và đăng ký router tổng. `core/config.py` đọc cấu hình môi trường, gồm `DATABASE_URL`. `core/exceptions.py` giữ lỗi dùng chung tại lớp ứng dụng và tích hợp xử lý lỗi tại API. `core/security.py` xác thực danh tính cho lớp API, còn service kiểm tra quyền trên tài nguyên. `core/logging.py` cấu hình log và loại dữ liệu nhạy cảm.
 
-`db/base.py` chứa `DeclarativeBase`. `db/session.py` tạo engine và quản lý vòng đời session. `alembic/env.py` nạp model đã có, dùng metadata chung và đọc URL kết nối từ môi trường. `shared/` dành cho hợp đồng có nhiều nơi sử dụng, ví dụ `LLMPort`.
+`backend/app/alembic/` là thư mục migration riêng, ngang hàng với `db/` và các package nghiệp vụ. Theo thiết kế, `alembic/env.py` nạp ORM model vào metadata chung và đọc URL kết nối từ môi trường.
+
+`db/base.py` cung cấp declarative base. Theo thiết kế, `db/session.py` tạo engine và quản lý vòng đời session. `shared/` dành cho hợp đồng có nhiều nơi sử dụng, ví dụ `LLMPort`.
 
 ## 3. Trách nhiệm từng file trong module
 
@@ -86,24 +94,24 @@ deep-research-v3/
 | `dependencies.py` | Lắp repository, service và adapter cho entry point của module. |
 | `adapters/` | Hiện thực port gọi provider, với timeout, xác thực API, parse response và ánh xạ lỗi. |
 
-Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ cần domain, service và ports. Ví dụ `search/adapters/pubmed.py` thực hiện `SearchSourcePort`, còn chuẩn hóa và quy tắc dedup thuộc module Search.
+Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ cần domain, service và ports. Ví dụ `module_search/adapters/pubmed.py` thực hiện `SearchSourcePort`, còn chuẩn hóa và quy tắc dedup thuộc module Search.
 
 ## 4. Bản đồ module và điểm bắt đầu đọc
 
 | Module | Đọc trước | Trách nhiệm |
 |---|---|---|
-| Runs | `runs/domain.py`, `runs/service.py` | Tạo, đọc, hủy run, kiểm tra transition và ghi lịch sử. |
-| Planning | `planning/service.py` | Tạo plan có phạm vi, tiêu chí, queries và nguồn, quản lý version để trình A1. |
-| Approval | `approval/service.py`, `approval/domain.py` | Tạo snapshot/request, nhận quyết định của reviewer và kiểm tra snapshot hiện hành. |
-| Search | `search/service.py`, `search/ports.py` | Tìm theo plan đã duyệt, theo dõi attempt, hợp nhất định danh và lưu provenance. |
-| Screening | `screening/service.py` | Áp tiêu chí đã duyệt và lưu quyết định cùng lý do. |
-| Reading | `reading/service.py`, `reading/ports.py` | Lấy full text và trích dẫn bằng chứng có locator, version/hash và trạng thái verification. |
-| Gap Check | `gap_check/domain.py`, `gap_check/service.py` | Kiểm coverage, mâu thuẫn, phạm vi và budget trước khi chọn bước kế tiếp. |
-| Synthesis | `synthesis/service.py` | Tạo findings từ snapshot đã qua A2 và kiểm từng claim thực nghiệm có evidence hỗ trợ. |
-| Report | `report/service.py` | Xuất draft hoặc reviewed với references và limitations. |
-| Study Design | `study_design/` khi mở rộng | Đề xuất protocol từ khoảng trống nghiên cứu. Module nằm ngoài đường găng MVP. |
+| Runs | `module_runs/domain.py`, `module_runs/service.py` | Tạo, đọc, hủy run, kiểm tra transition và ghi lịch sử. |
+| Planning | `module_planning/service.py` | Tạo plan có phạm vi, tiêu chí, queries và nguồn, quản lý version để trình A1. |
+| Approval | `module_approval/service.py`, `module_approval/domain.py` | Tạo snapshot/request, nhận quyết định của reviewer và kiểm tra snapshot hiện hành. |
+| Search | `module_search/service.py`, `module_search/ports.py` | Tìm theo plan đã duyệt, theo dõi attempt, hợp nhất định danh và lưu provenance. |
+| Screening | `module_screening/service.py` | Áp tiêu chí đã duyệt và lưu quyết định cùng lý do. |
+| Reading | `module_reading/service.py`, `module_reading/ports.py` | Lấy full text và trích dẫn bằng chứng có locator, version/hash và trạng thái verification. |
+| Gap Check | `module_gap_check/domain.py`, `module_gap_check/service.py` | Kiểm coverage, mâu thuẫn, phạm vi và budget trước khi chọn bước kế tiếp. |
+| Synthesis | `module_synthesis/service.py` | Tạo findings từ snapshot đã qua A2 và kiểm từng claim thực nghiệm có evidence hỗ trợ. |
+| Report | `module_report/service.py` | Xuất draft hoặc reviewed với references và limitations. |
+| Study Design | `module_study_design/` khi mở rộng | Đề xuất protocol từ khoảng trống nghiên cứu. Module nằm ngoài đường găng MVP. |
 
-Các đường dẫn trong bảng là điểm vào dự kiến dưới `backend/app/modules/`. Module gọi public service hoặc contract của module khác. Domain chỉ phụ thuộc quy tắc và kiểu dữ liệu nghiệp vụ. API, SQLAlchemy, LangGraph và SDK provider nằm ở lớp tích hợp.
+Các đường dẫn trong bảng là điểm vào dự kiến dưới `backend/app/`. Mỗi package dùng tiền tố `module_` để hỗ trợ import chuẩn của Python. Module gọi public service hoặc contract của module khác. Domain chỉ phụ thuộc quy tắc và kiểu dữ liệu nghiệp vụ. API, SQLAlchemy, LangGraph và SDK provider nằm ở lớp tích hợp.
 
 ## 5. Luồng gọi và ranh giới transaction
 
@@ -129,6 +137,6 @@ Các đường dẫn trong bảng là điểm vào dự kiến dưới `backend/
 
 Đặt test quy tắc domain và use case với fake port trong `tests/unit/`, test repository/migration/provider adapter trong `tests/integration/`, và test luồng A1 đến Report trong `tests/e2e/`. Kiểm thử shape DTO và mapping lỗi ở lớp biên. Đánh giá precision/recall sàng lọc, locator và hỗ trợ claim bằng bộ dữ liệu đánh giá riêng.
 
-Từ thư mục gốc có thể kiểm tra và khởi động cấu hình DB đã có bằng `docker compose config --quiet` và `docker compose up -d --wait postgres`. Sau khi tạo app entry point và Alembic, chạy từ `backend/` bằng `uv run uvicorn app.main:app --reload` và `uv run alembic upgrade head` với `DATABASE_URL` đã cấu hình. Các lệnh app và migration là điểm vào dự kiến của Phase 0.
+Từ thư mục gốc có thể kiểm tra và khởi động cấu hình DB bằng `docker compose config --quiet` và `docker compose up -d --wait postgres`. Trong Phase 0, sau khi triển khai FastAPI entry point và cấu hình `env.py` cùng `DATABASE_URL`, chạy từ `backend/` bằng `uv run uvicorn app.main:app --reload` và `uv run alembic upgrade head`.
 
 [architecture]: architecture%20%281%29.md

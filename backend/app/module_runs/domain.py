@@ -8,6 +8,8 @@ class RunStatus(str, Enum):
     CREATED = "created"
     PENDING_A1 = "pending_a1"
     READY_FOR_SEARCH = "ready_for_search"
+    PLAN_REVISION_REQUESTED = "plan_revision_requested"
+    CANCELLED = "cancelled"
     SEARCHING = "searching"
 
 
@@ -25,6 +27,12 @@ class Run:
 
 class RunRuleViolation(ValueError):
     """Vi phạm quy tắc nghiệp vụ của research run."""
+
+
+def plan_ready_for_a1(status: RunStatus) -> RunStatus:
+    if status != RunStatus.CREATED:
+        raise RunRuleViolation("Run phải ở trạng thái created để tạo plan đầu tiên.")
+    return RunStatus.PENDING_A1
 
 
 def approve_a1(

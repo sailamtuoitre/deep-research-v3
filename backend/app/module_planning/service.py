@@ -1,4 +1,12 @@
+from uuid import UUID
+
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.module_runs import service as runs
+
+from . import repository
+from .domain import Plan
 
 
 class ResearchPlan(BaseModel):
@@ -21,3 +29,34 @@ def generate_plan(research_question: str) -> ResearchPlan:
         ],
         search_queries=[research_question],
     )
+
+
+def create_initial_plan(db: Session, *, caller_id: UUID, run_id: UUID) -> tuple[Plan, bool]:
+    """Tạo plan v1 hoặc trả lại plan đã lưu khi request được gửi lại."""
+    with db.begin():
+        # Khóa run trước khi tìm plan v1 để hai request cùng run được xử lý tuần tự.
+        run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
+        existing = repository.find_initial_plan(db, run_id=run.id)
+        if existing is not None:
+            return existing, False
+
+        draft = generate_plan(run.question)
+        plan = repository.insert_initial_plan(
+            db,
+            run_id=run.id,
+            subquestions=[draft.research_question],
+            criteria={
+                "objective": draft.objective,
+                "scope": draft.scope,
+                "inclusion": draft.inclusion_criteria,
+            },
+            queries=draft.search_queries,
+            sources=[],
+        )
+        runs.record_plan_ready(db, run=run, plan_version=plan.version)
+        return plan, True
+
+
+def list_plans(db: Session, *, caller_id: UUID, run_id: UUID) -> list[Plan]:
+    run = runs.get_run(db, caller_id=caller_id, run_id=run_id)
+    return repository.list_plans(db, run_id=run.id)

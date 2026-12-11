@@ -10,6 +10,8 @@
 - `owner_id` và `actor_id` lấy từ danh tính đã xác thực. Cách lưu tài khoản và mô hình cấp quyền duyệt sẽ được chốt khi triển khai xác thực.
 - Ba hợp đồng có mục đích riêng. HTTP DTO validate dữ liệu qua API. Domain contract giữ invariant và dùng trong service. ORM model ánh xạ dữ liệu PostgreSQL.
 
+Đặt ORM model tại `backend/app/module_<tên>/models.py`, quy tắc và kiểu nghiệp vụ tại `backend/app/module_<tên>/domain.py`, và HTTP DTO tại `backend/app/module_<tên>/schemas.py`. Ví dụ, bảng `research_runs` thuộc `module_runs/models.py`, còn `CreateRunRequest` thuộc `module_runs/schemas.py`. Kiểu `WorkflowState` đặt tại `backend/app/workflow/state.py`. Xem [cây thư mục](codebase.md#2-cây-thư-mục-dự-kiến) để tra các đường dẫn đầy đủ.
+
 ## 2. Bảng nghiệp vụ theo module
 
 | Module / bảng | Cột chính đề xuất | Quan hệ và ràng buộc |
@@ -70,6 +72,8 @@ Các endpoint dùng tiền tố `/api/v1`. Ký hiệu `?` chỉ trường tùy c
 Dùng HTTP 422 cho validation, 404 khi resource không tồn tại hoặc caller không được thấy, và 409 khi state/version/snapshot xung đột. `POST /runs/{id}/start` chỉ trả 202 khi có cơ chế tiếp nhận job đáng tin cậy. Dữ liệu trả qua `payload` và lỗi cần qua DTO công khai để giới hạn trường nội bộ hoặc nhạy cảm.
 
 ## 5. Thứ tự tạo migration
+
+`backend/alembic.ini` trỏ đến thư mục migration riêng `backend/app/alembic/`. Đặt revision trong `backend/app/alembic/versions/` và nạp ORM model vào metadata chung qua `backend/app/alembic/env.py`. Revision `a17c3e5d920b` tạo ba bảng `research_runs`, `run_events` và `research_plans`, tiếp sau revision khởi tạo `891cdc76ec2d`.
 
 1. Phase 0 xác minh kết nối DB, Alembic và metadata discovery.
 2. Phase 1 tạo Runs, Planning, snapshot và approval cho A1. Kiểm thử FK, unique version và stale approval.

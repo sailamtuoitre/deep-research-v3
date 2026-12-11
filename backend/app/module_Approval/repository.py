@@ -1,0 +1,64 @@
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .models import ApprovalDecision, ApprovalRequest, ApprovalSnapshot
+
+
+def list_requests(db: Session, run_id: UUID) -> list[ApprovalRequest]:
+    stmt = (
+        select(ApprovalRequest)
+        .where(ApprovalRequest.run_id == run_id, ApprovalRequest.gate == "A1")
+        .order_by(ApprovalRequest.created_at, ApprovalRequest.id)
+    )
+    return list(db.scalars(stmt))
+
+
+def find_pending(db: Session, run_id: UUID) -> ApprovalRequest | None:
+    stmt = select(ApprovalRequest).where(
+        ApprovalRequest.run_id == run_id,
+        ApprovalRequest.gate == "A1",
+        ApprovalRequest.status == "pending",
+    )
+    return db.scalars(stmt).one_or_none()
+
+
+def insert_request(
+    db: Session, *, run_id: UUID, plan_id: UUID, plan_version: int,
+    run_state_version: int, payload: dict[str, Any], digest: str,
+) -> ApprovalRequest:
+    row = ApprovalRequest(
+        run_id=run_id, gate="A1", status="pending",
+        snapshot=ApprovalSnapshot(
+            plan_id=plan_id, plan_version=plan_version, run_state_version=run_state_version,
+            payload=payload, content_hash=digest,
+        ),
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def find_request(db: Session, approval_id: UUID) -> ApprovalRequest | None:
+    stmt = select(ApprovalRequest).where(
+        ApprovalRequest.id == approval_id, ApprovalRequest.gate == "A1"
+    ).execution_options(populate_existing=True)
+    return db.scalars(stmt).one_or_none()
+
+
+def find_decision(db: Session, approval_id: UUID) -> ApprovalDecision | None:
+    stmt = select(ApprovalDecision).where(ApprovalDecision.approval_request_id == approval_id)
+    return db.scalars(stmt).one_or_none()
+
+
+def insert_decision(
+    db: Session, *, approval_id: UUID, actor_id: UUID, decision: str, reason: str | None,
+) -> ApprovalDecision:
+    row = ApprovalDecision(
+        approval_request_id=approval_id, actor_id=actor_id, decision=decision, reason=reason,
+    )
+    db.add(row)
+    db.flush()
+    return row
