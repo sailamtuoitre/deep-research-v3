@@ -12,6 +12,7 @@ dependencies = [
     "fastapi[standard]>=0.166.0",
     "psycopg[binary]>=3.3.10",
     "pydantic-settings>=2.16.4",
+    "pypdf>=6,<7",
     "sqlalchemy>=2.1.10",
     "uvicorn>=0.56.0",
 ]

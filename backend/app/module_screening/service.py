@@ -55,3 +55,11 @@ def list_decisions(
     _candidate_plan_id(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
     rows = repository.list_decisions(db, candidate_id=candidate_id)
     return [DecisionResponse.model_validate(row) for row in rows]
+
+
+def get_latest_decision(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+) -> DecisionResponse | None:
+    _candidate_plan_id(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
+    row = repository.get_latest_decision(db, candidate_id=candidate_id)
+    return DecisionResponse.model_validate(row) if row is not None else None

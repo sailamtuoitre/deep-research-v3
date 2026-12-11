@@ -29,3 +29,10 @@ def list_decisions(db: Session, *, candidate_id: UUID) -> list[ScreeningDecision
         .where(ScreeningDecision.candidate_id == candidate_id)
         .order_by(ScreeningDecision.version)
     ))
+
+
+def get_latest_decision(db: Session, *, candidate_id: UUID) -> ScreeningDecision | None:
+    return db.scalar(
+        select(ScreeningDecision).where(ScreeningDecision.candidate_id == candidate_id)
+        .order_by(ScreeningDecision.version.desc()).limit(1)
+    )

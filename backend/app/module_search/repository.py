@@ -115,3 +115,12 @@ def find_candidate_plan(
         select(RunCandidate.plan_id)
         .where(RunCandidate.id == candidate_id, RunCandidate.plan_id.in_(plan_ids))
     )
+
+
+def find_candidate(
+    db: Session, *, candidate_id: UUID, plan_ids: list[UUID],
+) -> RunCandidate | None:
+    return db.scalar(
+        select(RunCandidate)
+        .where(RunCandidate.id == candidate_id, RunCandidate.plan_id.in_(plan_ids))
+    )

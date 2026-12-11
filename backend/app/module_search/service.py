@@ -102,3 +102,11 @@ def find_candidate_plan(
 ) -> UUID | None:
     plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
     return repository.find_candidate_plan(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])
+
+
+def get_candidate(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+) -> CandidateResponse | None:
+    plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
+    candidate = repository.find_candidate(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])
+    return CandidateResponse.model_validate(candidate) if candidate is not None else None

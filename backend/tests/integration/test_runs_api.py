@@ -173,6 +173,167 @@ class RunsApiTest(TestCase):
         self.assertEqual(self.client.post(url, json=request).status_code, 404)
 
 
+    def test_reading_verifies_source_and_persists_evidence_for_included_candidate(self):
+        from hashlib import sha256
+        from unittest.mock import Mock
+
+        from app.module_Reading.domain import FullText, FullTextError
+        from app.module_Reading.models import EvidenceRecord
+        from app.module_Reading.router import get_full_text_provider
+
+        run, _, approval = self._create_pending_approval()
+        base = f"/api/v1/runs/{run['id']}"
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.return_value = [SearchHit("111", "Example article", [])]
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = []
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        candidate, = self.client.get(f"{base}/search/candidates").json()
+
+        xml = (b"<article><front><article-meta><article-version>2</article-version>"
+               b"</article-meta></front><body><sec><title>Results</title>"
+               b"<p>Eight samples were analyzed.</p></sec></body></article>")
+        provider = Mock()
+        full_text = FullText("https://example.test/PMC111/fullTextXML", None, xml)
+        provider.fetch.return_value = full_text
+        app.dependency_overrides[get_full_text_provider] = lambda: provider
+        screening = f"{base}/screening/candidates/{candidate['id']}/decisions"
+        reading = f"{base}/reading/candidates/{candidate['id']}"
+        self.assertEqual(self.client.get(f"{reading}/full-text").status_code, 409)
+        provider.fetch.assert_not_called()
+
+        decision = {"decision": "include", "criterion_ids": ["inclusion:1"], "reason": "Matches scope"}
+        self.assertEqual(self.client.post(screening, json=decision).status_code, 201)
+        provider.fetch.side_effect = FullTextError("full_text_unavailable", 404)
+        self.assertEqual(self.client.get(f"{reading}/full-text").json(), {"detail": "full_text_unavailable"})
+        provider.fetch.side_effect = None
+        source_response = self.client.get(f"{reading}/full-text")
+        self.assertEqual(source_response.status_code, 200, source_response.text)
+        source_body = source_response.json()
+        locator = {"kind": "jats_paragraph", "paragraph": 1, "section": ["Results"]}
+        self.assertEqual(source_body["passages"], [{"locator": locator, "text": "Eight samples were analyzed."}])
+        self.assertEqual(source_body["source_hash"], sha256(xml).hexdigest())
+        self.assertEqual(source_body["source_version"], "2")
+
+        request = {"source_hash": source_body["source_hash"], "paragraph": 1, "excerpt": "Eight samples"}
+        url = f"{reading}/evidence"
+        self.assertEqual(self.client.post(url, json={**request, "paragraph": "1"}).status_code, 422)
+        self.assertEqual(self.client.post(url, json={**request, "source_hash": "0" * 64}).status_code, 409)
+        self.assertEqual(self.client.post(url, json={**request, "excerpt": "Nine samples"}).status_code, 409)
+        self.assertEqual(self.client.get(f"{base}/evidence").json(), [])
+
+        def exclude_during_fetch(_paper):
+            response = self.client.post(screening, json={**decision, "decision": "exclude"})
+            self.assertEqual(response.status_code, 201, response.text)
+            return full_text
+
+        provider.fetch.side_effect = exclude_during_fetch
+        self.assertEqual(self.client.post(url, json=request).status_code, 409)
+        self.assertEqual(self.client.get(f"{base}/evidence").json(), [])
+        provider.fetch.side_effect = None
+        self.assertEqual(self.client.post(screening, json=decision).status_code, 201)
+        response = self.client.post(url, json=request)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
+        body = response.json()
+        self.assertEqual(body["locator"], locator)
+        self.assertEqual(body["source_hash"], request["source_hash"])
+        self.assertEqual(body["source_version"], "2")
+        self.assertEqual(body["excerpt"], request["excerpt"])
+        self.assertEqual(body["paper_id"], candidate["paper"]["id"])
+        self.assertEqual(body["candidate_id"], candidate["id"])
+        self.assertEqual(body["plan_id"], candidate["plan_id"])
+        self.assertIs(type(body["plan_version"]), int)
+        self.assertEqual(body["plan_version"], 1)
+        self.assertEqual(body["verification_status"], "source_verified")
+        self.assertIsNotNone(datetime.fromisoformat(body["created_at"]).utcoffset())
+        response = self.client.get(f"{base}/evidence")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), [body])
+        with Session(self.connection) as db:
+            row = db.get_one(EvidenceRecord, UUID(body["id"]))
+            self.assertEqual(row.excerpt, request["excerpt"])
+            self.assertEqual(row.locator, locator)
+        app.dependency_overrides[get_caller_id] = uuid4
+        self.assertEqual(self.client.get(f"{base}/evidence").status_code, 404)
+        self.assertEqual(self.client.post(url, json=request).status_code, 404)
+
+
+    def test_reading_arxiv_cites_pdf_page_and_hash(self):
+        from hashlib import sha256
+        from io import BytesIO
+
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        run, _, approval = self._create_pending_approval()
+        base = f"/api/v1/runs/{run['id']}"
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        europe_pmc = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        europe_pmc.search.return_value = []
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = [
+            SearchHit(None, "PDF fixture", [], source_record_id="2401.01234v2", arxiv_id="2401.01234"),
+        ]
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        candidate, = self.client.get(f"{base}/search/candidates").json()
+        screening = f"{base}/screening/candidates/{candidate['id']}/decisions"
+        decision = {"decision": "include", "criterion_ids": ["inclusion:1"], "reason": "Matches scope"}
+        self.assertEqual(self.client.post(screening, json=decision).status_code, 201)
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        page = writer.add_blank_page(width=200, height=200)
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 12 Tf 10 50 Td (A testable result.) Tj ET")
+        page[NameObject("/Contents")] = stream
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({
+                NameObject("/F1"): DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }),
+            }),
+        })
+        buffer = BytesIO()
+        writer.write(buffer)
+        pdf = buffer.getvalue()
+        source_url = "https://arxiv.org/pdf/2401.01234v2"
+        download = self.enterContext(patch(
+            "app.module_Reading.adapters.arxiv.download", return_value=(pdf, source_url),
+        ))
+        reading = f"{base}/reading/candidates/{candidate['id']}"
+        response = self.client.get(f"{reading}/full-text")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["passages"], [
+            {"locator": {"kind": "pdf_page", "page": 2}, "text": "A testable result."},
+        ])
+        self.assertEqual(response.json()["source_hash"], sha256(pdf).hexdigest())
+        self.assertEqual(response.json()["source_version"], "v2")
+        self.assertEqual(download.call_args.args[0], "https://arxiv.org/pdf/2401.01234")
+
+        request = {"page": 2, "source_hash": sha256(pdf).hexdigest(), "excerpt": "testable result"}
+        self.assertEqual(self.client.post(f"{reading}/evidence", json={**request, "paragraph": 1}).status_code, 422)
+        self.assertEqual(self.client.post(f"{reading}/evidence", json={**request, "page": 1}).status_code, 409)
+        response = self.client.post(f"{reading}/evidence", json=request)
+        self.assertEqual(response.status_code, 201, response.text)
+        saved = response.json()
+        self.assertEqual(saved["locator"], {"kind": "pdf_page", "page": 2})
+        self.assertEqual(saved["verification_status"], "source_verified")
+        self.assertEqual(saved["source_url"], source_url)
+        self.assertEqual(self.client.get(f"{base}/evidence").json(), [saved])
+
+
     def test_search_reads_history_across_plan_versions(self):
         from app.module_planning.models import ResearchPlan
         from app.module_search import repository as search
