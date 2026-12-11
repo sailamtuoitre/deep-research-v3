@@ -6,6 +6,7 @@ from app.db.session import engine
 from app.module_Approval import models as approval_models  # noqa: F401
 from app.module_planning import models as planning_models  # noqa: F401
 from app.module_runs import models as runs_models  # noqa: F401
+from app.module_screening import models as screening_models  # noqa: F401
 from app.module_search import models as search_models  # noqa: F401
 
 

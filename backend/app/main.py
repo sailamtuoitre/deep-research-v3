@@ -4,6 +4,7 @@ from app.module_Approval.router import router as approval_router
 
 from app.module_planning.router import router as planning_router
 from app.module_runs.router import router as runs_router
+from app.module_screening.router import router as screening_router
 from app.module_search.router import router as search_router
 
 app = FastAPI()
@@ -11,3 +12,4 @@ app.include_router(runs_router)
 app.include_router(planning_router)
 app.include_router(approval_router)
 app.include_router(search_router)
+app.include_router(screening_router)

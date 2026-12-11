@@ -107,3 +107,11 @@ def store_hits(db: Session, *, attempt: SearchAttempt, hits: list[SearchHit]) ->
         }
         if discovery not in candidate.provenance:
             candidate.provenance = [*candidate.provenance, discovery]
+
+def find_candidate_plan(
+    db: Session, *, candidate_id: UUID, plan_ids: list[UUID],
+) -> UUID | None:
+    return db.scalar(
+        select(RunCandidate.plan_id)
+        .where(RunCandidate.id == candidate_id, RunCandidate.plan_id.in_(plan_ids))
+    )

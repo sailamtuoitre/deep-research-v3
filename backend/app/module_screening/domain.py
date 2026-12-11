@@ -1,0 +1,31 @@
+from enum import Enum
+
+
+class Decision(str, Enum):
+    INCLUDE = "include"
+    EXCLUDE = "exclude"
+    UNCERTAIN = "uncertain"
+
+
+class ScreeningConflict(ValueError):
+    pass
+
+
+class CandidateNotFound(LookupError):
+    pass
+
+
+def approved_criteria(criteria: dict) -> dict[str, str]:
+    """Identify each text criterion by its position in the immutable A1 snapshot."""
+    result = {}
+    for group in ("inclusion", "exclusion"):
+        entries = criteria.get(group, [])
+        if not isinstance(entries, list):
+            raise ScreeningConflict(f"Invalid approved {group} criteria.")
+        for index, entry in enumerate(entries, start=1):
+            if not isinstance(entry, str) or not entry.strip():
+                raise ScreeningConflict(f"Invalid approved {group} criterion at position {index}.")
+            result[f"{group}:{index}"] = entry
+    if not result:
+        raise ScreeningConflict("The approved plan must contain screening criteria.")
+    return result

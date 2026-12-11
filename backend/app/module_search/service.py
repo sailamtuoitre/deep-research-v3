@@ -96,3 +96,9 @@ def list_candidates(db: Session, *, caller_id: UUID, run_id: UUID) -> list[Candi
     plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
     rows = repository.list_candidates(db, plan_ids=[plan.id for plan in plans])
     return [CandidateResponse.model_validate(row) for row in rows]
+
+def find_candidate_plan(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+) -> UUID | None:
+    plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
+    return repository.find_candidate_plan(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])

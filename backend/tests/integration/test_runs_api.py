@@ -109,6 +109,70 @@ class RunsApiTest(TestCase):
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
 
+    def test_screening_uses_approved_criteria_and_persists_decision_history(self):
+        from app.module_screening.models import ScreeningDecision
+
+        run, _, approval = self._create_pending_approval()
+        base = f"/api/v1/runs/{run['id']}"
+        self.assertEqual(self.client.get(f"{base}/screening/criteria").status_code, 409)
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self.client.get(f"{base}/screening/criteria")
+        self.assertEqual(response.status_code, 200, response.text)
+        criteria = response.json()
+        self.assertEqual(criteria["plan_id"], approval["snapshot"]["plan_id"])
+        self.assertEqual(criteria["plan_version"], 1)
+        self.assertIsInstance(criteria["criteria"]["inclusion:1"], str)
+
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.return_value = [SearchHit("111", "Example article", [])]
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = []
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        candidate, = self.client.get(f"{base}/search/candidates").json()
+        url = f"{base}/screening/candidates/{candidate['id']}/decisions"
+
+        request = {"decision": "uncertain", "criterion_ids": ["inclusion:1"], "reason": "Need more detail"}
+        self.assertEqual(self.client.post(url, json={**request, "reason": " "}).status_code, 422)
+        self.assertEqual(self.client.post(url, json={**request, "criterion_ids": ["inclusion:99"]}).status_code, 409)
+        self.assertEqual(self.client.get(url).json(), [])
+
+        history = []
+        for version, decision in enumerate(("uncertain", "include", "exclude"), start=1):
+            response = self.client.post(url, json={**request, "decision": decision})
+            self.assertEqual(response.status_code, 201, response.text)
+            body = response.json()
+            self.assertEqual(set(body), {
+                "id", "candidate_id", "version", "decision", "criterion_ids", "reason", "actor_id", "created_at",
+            })
+            self.assertEqual(body["candidate_id"], candidate["id"])
+            self.assertEqual(body["actor_id"], str(self.caller_id))
+            self.assertIs(type(body["version"]), int)
+            self.assertEqual(body["version"], version)
+            self.assertEqual(body["decision"], decision)
+            self.assertEqual(body["criterion_ids"], request["criterion_ids"])
+            self.assertEqual(body["reason"], request["reason"])
+            self.assertIsNotNone(datetime.fromisoformat(body["created_at"]).utcoffset())
+            history.append(body)
+
+        self.assertEqual(self.client.get(url).json(), history)
+        with Session(self.connection) as db:
+            row = db.get_one(ScreeningDecision, UUID(history[0]["id"]))
+            self.assertEqual(row.reason, request["reason"])
+            self.assertEqual(row.criterion_ids, request["criterion_ids"])
+
+        other_run = self.client.post("/api/v1/runs", json={"question": "Another run"}).json()
+        foreign_url = url.replace(run["id"], other_run["id"])
+        self.assertEqual(self.client.get(foreign_url).status_code, 404)
+        self.assertEqual(self.client.post(foreign_url, json=request).status_code, 404)
+        app.dependency_overrides[get_caller_id] = uuid4
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url, json=request).status_code, 404)
+
+
     def test_search_reads_history_across_plan_versions(self):
         from app.module_planning.models import ResearchPlan
         from app.module_search import repository as search
