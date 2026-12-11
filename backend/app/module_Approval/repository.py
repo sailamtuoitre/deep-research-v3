@@ -25,6 +25,22 @@ def find_pending(db: Session, run_id: UUID) -> ApprovalRequest | None:
     return db.scalars(stmt).one_or_none()
 
 
+def find_approved_snapshot(
+    db: Session, *, run_id: UUID, plan_id: UUID,
+) -> ApprovalSnapshot | None:
+    stmt = (
+        select(ApprovalSnapshot)
+        .join(ApprovalRequest, ApprovalRequest.snapshot_id == ApprovalSnapshot.id)
+        .where(
+            ApprovalRequest.run_id == run_id, ApprovalRequest.gate == "A1",
+            ApprovalRequest.status == "approved", ApprovalSnapshot.plan_id == plan_id,
+        )
+        .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id)
+        .limit(1)
+    )
+    return db.scalar(stmt)
+
+
 def insert_request(
     db: Session, *, run_id: UUID, plan_id: UUID, plan_version: int,
     run_state_version: int, payload: dict[str, Any], digest: str,

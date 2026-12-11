@@ -11,12 +11,14 @@
 | [backend/uv.lock](../backend/uv.lock) và [backend/.python-version](../backend/.python-version) | Lockfile của uv và mốc Python 3.11 dùng khi phát triển. |
 | [backend/alembic.ini](../backend/alembic.ini) | Trỏ đến `backend/app/alembic/`, nơi đặt `env.py`, template revision và các revision trong `versions/`. |
 | `backend/app/db/` | Đã có `base.py` và `session.py`. Cấu hình session và tích hợp migration thuộc Phase 0. |
+| `backend/app/module_planning/` | Tạo plan phiên bản đầu và liệt kê các phiên bản plan của run. |
+| `backend/app/module_Approval/` | Tạo và liệt kê yêu cầu duyệt A1, ghi quyết định và kiểm tra plan được trình duyệt còn hiện hành. |
 
 Kiểm chứng kết nối DB, migration và health endpoint là điều kiện hoàn thành Phase 0.
 
 ## 2. Cây thư mục dự kiến
 
-Cây này kết hợp đường dẫn đã có ở mục 1 với cấu trúc đích. Entry point FastAPI, các module nghiệp vụ, workflow và test là phần dự kiến.
+Cây này kết hợp mã nguồn hiện có với cấu trúc đích. FastAPI đã đăng ký router riêng cho Planning và Approval trong `main.py`. Các module ở những giai đoạn sau và workflow vẫn là cấu trúc đích.
 
 ```text
 deep-research-v3/
@@ -58,7 +60,7 @@ deep-research-v3/
     │   ├── module_screening/
     │   ├── module_reading/
     │   ├── module_gap_check/
-    │   ├── module_approval/
+    │   ├── module_Approval/
     │   ├── module_synthesis/
     │   ├── module_report/
     │   ├── module_study_design/
@@ -94,15 +96,13 @@ deep-research-v3/
 | `dependencies.py` | Lắp repository, service và adapter cho entry point của module. |
 | `adapters/` | Hiện thực port gọi provider, với timeout, xác thực API, parse response và ánh xạ lỗi. |
 
-Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ cần domain, service và ports. Ví dụ `module_search/adapters/pubmed.py` thực hiện `SearchSourcePort`, còn chuẩn hóa và quy tắc dedup thuộc module Search.
+Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ cần domain, service và ports. Ví dụ `module_search/adapters/europe_pmc.py` thực hiện `SearchSourcePort`, còn chuẩn hóa và quy tắc dedup thuộc module Search.
 
 ## 4. Bản đồ module và điểm bắt đầu đọc
 
 | Module | Đọc trước | Trách nhiệm |
 |---|---|---|
 | Runs | `module_runs/domain.py`, `module_runs/service.py` | Tạo, đọc, hủy run, kiểm tra transition và ghi lịch sử. |
-| Planning | `module_planning/service.py` | Tạo plan có phạm vi, tiêu chí, queries và nguồn, quản lý version để trình A1. |
-| Approval | `module_approval/service.py`, `module_approval/domain.py` | Tạo snapshot/request, nhận quyết định của reviewer và kiểm tra snapshot hiện hành. |
 | Search | `module_search/service.py`, `module_search/ports.py` | Tìm theo plan đã duyệt, theo dõi attempt, hợp nhất định danh và lưu provenance. |
 | Screening | `module_screening/service.py` | Áp tiêu chí đã duyệt và lưu quyết định cùng lý do. |
 | Reading | `module_reading/service.py`, `module_reading/ports.py` | Lấy full text và trích dẫn bằng chứng có locator, version/hash và trạng thái verification. |
@@ -111,7 +111,28 @@ Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ 
 | Report | `module_report/service.py` | Xuất draft hoặc reviewed với references và limitations. |
 | Study Design | `module_study_design/` khi mở rộng | Đề xuất protocol từ khoảng trống nghiên cứu. Module nằm ngoài đường găng MVP. |
 
-Các đường dẫn trong bảng là điểm vào dự kiến dưới `backend/app/`. Mỗi package dùng tiền tố `module_` để hỗ trợ import chuẩn của Python. Module gọi public service hoặc contract của module khác. Domain chỉ phụ thuộc quy tắc và kiểu dữ liệu nghiệp vụ. API, SQLAlchemy, LangGraph và SDK provider nằm ở lớp tích hợp.
+Các đường dẫn trong bảng nằm dưới `backend/app/`. Theo cấu trúc đích, module gọi public service hoặc contract của module khác. Domain chỉ phụ thuộc quy tắc và kiểu dữ liệu nghiệp vụ. API, SQLAlchemy, LangGraph và SDK provider nằm ở lớp tích hợp.
+
+### 4.1. Planning — `module_planning/`
+
+Planning sở hữu nội dung plan và phiên bản plan của từng run. Code hiện có tạo plan phiên bản đầu từ câu hỏi nghiên cứu và đọc các phiên bản đã lưu. Tạo phiên bản mới khi cần đổi phạm vi là bước dự kiến ở mục 5.
+
+| File | Trách nhiệm |
+|---|---|
+| [`service.py`](../backend/app/module_planning/service.py) | Tạo nội dung plan, tạo plan ban đầu và liệt kê plan của run. |
+| `domain.py`, `models.py`, `repository.py` | Định nghĩa `Plan`, lưu vào `research_plans` và truy vấn phiên bản hiện hành qua `find_current_plan`. |
+| `router.py`, `schemas.py` | Cung cấp API tạo và liệt kê plan cùng DTO `PlanResponse`. |
+
+### 4.2. Approval — `module_Approval/`
+
+Approval sở hữu snapshot, yêu cầu duyệt và quyết định của reviewer. Với A1, service hiện đọc phiên bản plan hiện hành qua `module_planning.repository.find_current_plan` và dùng `PlanResponse` để tạo dữ liệu snapshot. Khi nhận quyết định, service kiểm tra yêu cầu còn ứng với plan hiện hành. A2 dùng snapshot bằng chứng trong cấu trúc đích.
+
+| File | Trách nhiệm |
+|---|---|
+| [`service.py`](../backend/app/module_Approval/service.py) | Tạo và liệt kê yêu cầu A1, kiểm tra tính hiện hành và ghi quyết định. |
+| `domain.py` | Định nghĩa quyết định, lỗi xung đột và hàm băm nội dung snapshot. |
+| `models.py`, `repository.py` | Lưu snapshot, yêu cầu duyệt và quyết định. |
+| `router.py`, `schemas.py` | Cung cấp API tạo và liệt kê yêu cầu, nhận quyết định và trả DTO duyệt. |
 
 ## 5. Luồng gọi và ranh giới transaction
 

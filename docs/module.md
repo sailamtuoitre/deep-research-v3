@@ -4,31 +4,35 @@ Mỗi module là một package `backend/app/module_<tên>/`. Ví dụ đầu ti�
 
 ## 1. Xác định trách nhiệm trước khi tạo file
 
-| Nội dung | Câu hỏi cần trả lời | Ví dụ với Runs |
-|---|---|---|
-| Use case và bên gọi | Ai gọi module để làm gì? | API gọi `create_run` và `get_run`. Workflow gọi các use case chuyển trạng thái khi được triển khai. |
-| Đầu vào và đầu ra | Cần dữ liệu gì và trả về gì? | `create_run` nhận danh tính người gọi và câu hỏi. Kết quả gồm ID, trạng thái, version và thời điểm tạo. |
-| Quy tắc và lỗi | Kiểm tra gì trước khi ghi? | Câu hỏi có nội dung sau khi trim, người tạo là chủ sở hữu, run mới có `status=created`, `stage=NULL`, `state_version=1`. |
-| Dữ liệu sở hữu | Module chịu trách nhiệm với bảng nào? | Runs sở hữu `research_runs` và `run_events`. |
-| Phụ thuộc | Cần DB, dịch vụ ngoài hay hợp đồng của module khác khi nào? | Tạo run cần danh tính từ lớp gọi và một giao dịch PostgreSQL để lưu run cùng event. |
+
+| Nội dung            | Câu hỏi cần trả lời                                         | Ví dụ với Runs                                                                                                           |
+| ------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Use case và bên gọi | Ai gọi module để làm gì?                                    | API gọi `create_run` và `get_run`. Workflow gọi các use case chuyển trạng thái khi được triển khai.                      |
+| Đầu vào và đầu ra   | Cần dữ liệu gì và trả về gì?                                | `create_run` nhận danh tính người gọi và câu hỏi. Kết quả gồm ID, trạng thái, version và thời điểm tạo.                  |
+| Quy tắc và lỗi      | Kiểm tra gì trước khi ghi?                                  | Câu hỏi có nội dung sau khi trim, người tạo là chủ sở hữu, run mới có `status=created`, `stage=NULL`, `state_version=1`. |
+| Dữ liệu sở hữu      | Module chịu trách nhiệm với bảng nào?                       | Runs sở hữu `research_runs` và `run_events`.                                                                             |
+| Phụ thuộc           | Cần DB, dịch vụ ngoài hay hợp đồng của module khác khi nào? | Tạo run cần danh tính từ lớp gọi và một giao dịch PostgreSQL để lưu run cùng event.                                      |
+
 
 ## 2. Các phần của một module
 
 Hợp đồng đầu vào, đầu ra và quy tắc nghiệp vụ là phần cốt lõi. Thêm file khi use case thực sự cần trách nhiệm tương ứng.
 
-| File | Khi nào cần | Phụ thuộc trực tiếp |
-|---|---|---|
-| `__init__.py` | Khai báo package. Có thể để trống. | Thư viện chuẩn khi cần. |
-| `domain.py` | Khai báo trạng thái, entity và quy tắc nghiệp vụ. | Thư viện chuẩn và kiểu nghiệp vụ thuần Python. |
-| `service.py` | Cung cấp use case mà API hoặc workflow có thể gọi. | Domain, kiểu đầu vào/đầu ra và port do bên gọi lắp vào. |
-| `ports.py` | Khai báo giao diện khi use case cần lưu dữ liệu, mở transaction hoặc gọi dịch vụ ngoài. | `Protocol` và kiểu nghiệp vụ dùng trong giao diện. |
-| `models.py` | Ánh xạ bảng mà module sở hữu. | SQLAlchemy và `app.db.base.Base`. |
-| `repository.py` | Đọc và ghi bảng, chuyển đổi giữa ORM và dữ liệu nghiệp vụ. | SQLAlchemy session, ORM model và domain của module. |
-| `schemas.py` | Khai báo request và response khi có HTTP API. | Pydantic và kiểu công khai cần cho hợp đồng HTTP. |
-| `router.py` | Khai báo endpoint, lấy caller, gọi use case và ánh xạ lỗi sang HTTP. | FastAPI, HTTP DTO, public service và dependency của module. |
-| `dependencies.py` | Lắp service với repository, session hoặc adapter thật. | Config, DB session và các lớp triển khai cần lắp. |
-| `adapters/` | Hiện thực tích hợp provider, LLM hoặc nguồn ngoài khi use case cần. | Port tương ứng, client HTTP hoặc SDK và cấu hình tại lớp tích hợp. |
-| `exceptions.py` | Tách lỗi nghiệp vụ dùng chung trong module khi cần. | Kiểu lỗi thuần Python. |
+
+| File              | Khi nào cần                                                                             | Phụ thuộc trực tiếp                                                |     |
+| ----------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | --- |
+| `__init__.py`     | Khai báo package. Có thể để trống.                                                      | Thư viện chuẩn khi cần.                                            |     |
+| `domain.py`       | Khai báo trạng thái, entity và quy tắc nghiệp vụ.                                       | Thư viện chuẩn và kiểu nghiệp vụ thuần Python.                     |     |
+| `service.py`      | Cung cấp use case mà API hoặc workflow có thể gọi.                                      | Domain, kiểu đầu vào/đầu ra và port do bên gọi lắp vào.            |     |
+| `ports.py`        | Khai báo giao diện khi use case cần lưu dữ liệu, mở transaction hoặc gọi dịch vụ ngoài. | `Protocol` và kiểu nghiệp vụ dùng trong giao diện.                 |     |
+| `models.py`       | Ánh xạ bảng mà module sở hữu.                                                           | SQLAlchemy và `app.db.base.Base`.                                  |     |
+| `repository.py`   | Đọc và ghi bảng, chuyển đổi giữa ORM và dữ liệu nghiệp vụ.                              | SQLAlchemy session, ORM model và domain của module.                |     |
+| `schemas.py`      | Khai báo request và response khi có HTTP API.                                           | Pydantic và kiểu công khai cần cho hợp đồng HTTP.                  |     |
+| `router.py`       | Khai báo endpoint, lấy caller, gọi use case và ánh xạ lỗi sang HTTP.                    | FastAPI, HTTP DTO, public service và dependency của module.        |     |
+| `dependencies.py` | Lắp service với repository, session hoặc adapter thật.                                  | Config, DB session và các lớp triển khai cần lắp.                  |     |
+| `adapters/`       | Hiện thực tích hợp provider, LLM hoặc nguồn ngoài khi use case cần.                     | Port tương ứng, client HTTP hoặc SDK và cấu hình tại lớp tích hợp. |     |
+| `exceptions.py`   | Tách lỗi nghiệp vụ dùng chung trong module khi cần.                                     | Kiểu lỗi thuần Python.                                             |     |
+
 
 Migration đặt tại `backend/app/alembic/versions/`. `env.py` của Alembic nạp ORM model vào metadata chung. Unit test và integration test đặt trong `backend/tests/unit/` và `backend/tests/integration/`. Xem [thiết kế schema](schemas.md).
 
@@ -53,12 +57,14 @@ flowchart LR
 
 Khi bắt đầu một module, chọn use case đầu tiên và triển khai trọn luồng dữ liệu của use case đó. Hoàn thành các bước áp dụng dưới đây trước khi chuyển sang module tiếp theo.
 
-| Bước | Việc thực hiện | Kết quả cần xác nhận |
-|---|---|---|
-| 1. Khai báo schema | Xác định tên trường, kiểu, trường bắt buộc hoặc có thể null, giá trị mặc định và ràng buộc. Chuẩn bị một mẫu dữ liệu hợp lệ và một mẫu sai kiểu hoặc sai ràng buộc. Khai báo DTO đầu vào/đầu ra trong `schemas.py` nếu có HTTP, hoặc kiểu dữ liệu công khai nếu gọi nội bộ. | Hợp đồng ghi rõ dữ liệu module nhận, lưu và trả. |
-| 2. Tạo schema lưu trữ | Nếu module có bảng riêng, khai báo ORM trong `models.py`, tạo revision Alembic cho bảng và ràng buộc cần ở bước này, rồi chạy `uv run alembic upgrade head` từ `backend/` trên PostgreSQL kiểm thử. | Migration chạy thành công, revision hiện hành và các bảng, cột, kiểu dữ liệu cần dùng khớp thiết kế. |
-| 3. Kiểm thử ghi và đọc | Gọi use case hoặc repository với dữ liệu mẫu, commit theo ranh giới transaction đã định, rồi đọc lại bằng session mới theo ID. Kiểm tra kiểu, giá trị, mặc định và quan hệ. Thử dữ liệu sai để xác nhận validation hoặc ràng buộc từ chối và không để lại bản ghi ghi dở. | Dữ liệu hợp lệ được lưu và đọc lại đúng. Dữ liệu lỗi được từ chối ở lớp chịu trách nhiệm. |
-| 4. Kiểm thử điểm vào | Nếu có API, gửi request tới endpoint rồi kiểm tra mã HTTP và JSON thô. Nếu module chỉ được gọi nội bộ, gọi public service hoặc workflow node và kiểm tra kiểu cùng giá trị đầu ra theo hợp đồng. | Điểm vào thực tế trả đúng dữ liệu và lỗi cho bên gọi. |
+
+| Bước                   | Việc thực hiện                                                                                                                                                                                                                                                              | Kết quả cần xác nhận                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 1. Khai báo schema     | Xác định tên trường, kiểu, trường bắt buộc hoặc có thể null, giá trị mặc định và ràng buộc. Chuẩn bị một mẫu dữ liệu hợp lệ và một mẫu sai kiểu hoặc sai ràng buộc. Khai báo DTO đầu vào/đầu ra trong `schemas.py` nếu có HTTP, hoặc kiểu dữ liệu công khai nếu gọi nội bộ. | Hợp đồng ghi rõ dữ liệu module nhận, lưu và trả.                                                     |
+| 2. Tạo schema lưu trữ  | Nếu module có bảng riêng, khai báo ORM trong `models.py`, tạo revision Alembic cho bảng và ràng buộc cần ở bước này, rồi chạy `uv run alembic upgrade head` từ `backend/` trên PostgreSQL kiểm thử.                                                                         | Migration chạy thành công, revision hiện hành và các bảng, cột, kiểu dữ liệu cần dùng khớp thiết kế. |
+| 3. Kiểm thử ghi và đọc | Gọi use case hoặc repository với dữ liệu mẫu, commit theo ranh giới transaction đã định, rồi đọc lại bằng session mới theo ID. Kiểm tra kiểu, giá trị, mặc định và quan hệ. Thử dữ liệu sai để xác nhận validation hoặc ràng buộc từ chối và không để lại bản ghi ghi dở.   | Dữ liệu hợp lệ được lưu và đọc lại đúng. Dữ liệu lỗi được từ chối ở lớp chịu trách nhiệm.            |
+| 4. Kiểm thử điểm vào   | Nếu có API, gửi request tới endpoint rồi kiểm tra mã HTTP và JSON thô. Nếu module chỉ được gọi nội bộ, gọi public service hoặc workflow node và kiểm tra kiểu cùng giá trị đầu ra theo hợp đồng.                                                                            | Điểm vào thực tế trả đúng dữ liệu và lỗi cho bên gọi.                                                |
+
 
 Ví dụ với `module_runs`, khai báo `CreateRunRequest`, `RunResponse` và mapping cho `research_runs` cùng `run_events`. Sau khi chạy migration, gửi câu hỏi mẫu qua endpoint tạo run. Dùng ID trả về để đọc lại bằng session mới, xác nhận `status="created"`, `state_version=1` và event tương ứng. Sau đó gửi câu hỏi chỉ có khoảng trắng, kiểm tra HTTP `422` và xác nhận không có run hay event mới từ request đó.
 
@@ -76,15 +82,17 @@ Nếu đang học cách nối ORM với Alembic, có thể tạo và đọc th�
 
 Đặt bài kiểm thử dự kiến tại `backend/tests/integration/test_runs_api.py`. Dùng app thật đã đăng ký router, danh tính kiểm thử và PostgreSQL kiểm thử đã chạy migration. Khai báo `response_model=RunResponse` trên endpoint và kiểm tra dữ liệu lấy từ `response.json()`. Kiểm tra JSON trước khi parse bằng Pydantic để phát hiện kiểu sai mà Pydantic có thể tự ép, chẳng hạn chuỗi `"1"` thay cho số nguyên.
 
-| Yêu cầu kiểm thử | Kết quả cần xác nhận |
-|---|---|
-| `POST /api/v1/runs` với `{"question": "  Câu hỏi nghiên cứu mẫu?  "}` | Mã thành công theo hợp đồng endpoint, đề xuất HTTP `201 Created`. Content type là `application/json`. |
-| Kiểm tra các trường JSON | `id` là chuỗi parse được thành UUID. `question` là chuỗi đã trim. `status` là chuỗi `"created"`. `stage` là `null` nếu được serialize hoặc được bỏ qua nếu DTO cấu hình bỏ trường null. |
-| Kiểm tra version và thời điểm | `state_version` là số nguyên JSON có giá trị `1`. `created_at` và `updated_at` là chuỗi ISO 8601 có thông tin múi giờ. |
-| Kiểm tra phạm vi dữ liệu | Response chỉ chứa các trường công khai của `RunResponse`. `owner_id` và metadata nội bộ nằm ngoài hợp đồng response. |
-| `GET /api/v1/runs/{id}` bằng ID vừa tạo, khi endpoint đã triển khai | HTTP `200`. ID khớp kết quả POST và JSON tuân theo cùng hợp đồng `RunResponse`. |
-| POST thiếu `question`, sai kiểu hoặc chỉ có khoảng trắng | HTTP `422`. Body lỗi có thông tin lỗi cho trường `question` theo hợp đồng validation. |
-| GET bằng danh tính khác, khi endpoint đã triển khai | HTTP `404` theo hợp đồng đọc tài nguyên, với body lỗi đúng định dạng công khai. |
+
+| Yêu cầu kiểm thử                                                    | Kết quả cần xác nhận                                                                                                                                                                    |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/runs` với `{"question": " Câu hỏi nghiên cứu mẫu? "}` | Mã thành công theo hợp đồng endpoint, đề xuất HTTP `201 Created`. Content type là `application/json`.                                                                                   |
+| Kiểm tra các trường JSON                                            | `id` là chuỗi parse được thành UUID. `question` là chuỗi đã trim. `status` là chuỗi `"created"`. `stage` là `null` nếu được serialize hoặc được bỏ qua nếu DTO cấu hình bỏ trường null. |
+| Kiểm tra version và thời điểm                                       | `state_version` là số nguyên JSON có giá trị `1`. `created_at` và `updated_at` là chuỗi ISO 8601 có thông tin múi giờ.                                                                  |
+| Kiểm tra phạm vi dữ liệu                                            | Response chỉ chứa các trường công khai của `RunResponse`. `owner_id` và metadata nội bộ nằm ngoài hợp đồng response.                                                                    |
+| `GET /api/v1/runs/{id}` bằng ID vừa tạo, khi endpoint đã triển khai | HTTP `200`. ID khớp kết quả POST và JSON tuân theo cùng hợp đồng `RunResponse`.                                                                                                         |
+| POST thiếu `question`, sai kiểu hoặc chỉ có khoảng trắng            | HTTP `422`. Body lỗi có thông tin lỗi cho trường `question` theo hợp đồng validation.                                                                                                   |
+| GET bằng danh tính khác, khi endpoint đã triển khai                 | HTTP `404` theo hợp đồng đọc tài nguyên, với body lỗi đúng định dạng công khai.                                                                                                         |
+
 
 Ví dụ kiểm tra trực tiếp JSON sau lời gọi POST, với giả định endpoint đã chốt HTTP `201`.
 

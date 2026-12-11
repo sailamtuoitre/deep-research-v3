@@ -36,6 +36,20 @@ def _response(request: ApprovalRequest, is_current: bool) -> ApprovalResponse:
     return ApprovalResponse.model_validate(request).model_copy(update={"is_current": is_current})
 
 
+def get_approved_plan(db: Session, *, run: Run) -> PlanResponse:
+    plan = _current_plan(db, run)
+    if plan is not None:
+        snapshot = repository.find_approved_snapshot(db, run_id=run.id, plan_id=plan.id)
+        if (
+            snapshot is not None
+            and snapshot.plan_version == plan.version
+            and snapshot.content_hash == content_hash(snapshot.payload)
+            and snapshot.content_hash == content_hash(plan.model_dump(mode="json"))
+        ):
+            return PlanResponse.model_validate(snapshot.payload)
+    raise ApprovalConflict("The current plan must be approved at A1.")
+
+
 def create_request(db: Session, *, caller_id: UUID, run_id: UUID) -> tuple[ApprovalResponse, bool]:
     with db.begin():
         run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)

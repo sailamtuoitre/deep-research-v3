@@ -51,7 +51,7 @@ def create_initial_plan(db: Session, *, caller_id: UUID, run_id: UUID) -> tuple[
                 "inclusion": draft.inclusion_criteria,
             },
             queries=draft.search_queries,
-            sources=[],
+            sources=["europe_pmc", "arxiv"],
         )
         runs.record_plan_ready(db, run=run, plan_version=plan.version)
         return plan, True

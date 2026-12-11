@@ -12,6 +12,7 @@ from app.db.session import engine, get_db
 from app.main import app
 from app.module_runs.models import ResearchRun, RunEvent
 from app.module_runs.router import get_caller_id
+from app.module_search.domain import SearchHit, SearchProviderError
 
 
 class RunsApiTest(TestCase):
@@ -41,6 +42,136 @@ class RunsApiTest(TestCase):
         response = self.client.post(url)
         self.assertEqual(response.status_code, 201, response.text)
         return run, url, response.json()
+
+    def test_search_uses_approved_query_and_keeps_attempts_and_provenance(self):
+        run, _, approval = self._create_pending_approval()
+        url = f"/api/v1/runs/{run['id']}/search"
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.side_effect = [
+            [SearchHit("111", "Example article", [], doi="https://doi.org/10.1234/EXAMPLE"),
+             SearchHit(None, "Example preprint", [], source_record_id="PPR123", source_collection="PPR")],
+            [SearchHit("222", "Example article", [], doi="10.1234/example")],
+            [SearchHit("222", "Example article", []),
+             SearchHit(None, "Example preprint", [], source_record_id="PPR123", source_collection="PPR")],
+            [],
+            SearchProviderError("timeout"),
+        ]
+        self.assertEqual(self.client.post(url).status_code, 409)
+        source.search.assert_not_called()
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.side_effect = lambda query: [
+            SearchHit(None, "arXiv example", [], source_record_id="2401.01234v2", arxiv_id="2401.01234"),
+        ]
+        attempts = []
+        for attempt_no in range(1, 6):
+            response = self.client.post(url)
+            self.assertEqual(response.status_code, 201, response.text)
+            attempt, arxiv_attempt = response.json()
+            self.assertEqual(arxiv_attempt["source"], "arxiv")
+            self.assertEqual(arxiv_attempt["status"], "succeeded")
+            self.assertEqual(attempt["attempt_no"], attempt_no)
+            self.assertEqual(attempt["plan_id"], approval["snapshot"]["plan_id"])
+            attempts.append(attempt)
+        self.assertEqual(source.search.call_args_list[0].args, ("Review this plan?",))
+        self.assertEqual(attempts[3]["status"], "succeeded")
+        self.assertEqual(attempts[3]["result_count"], 0)
+        self.assertEqual(attempts[4]["status"], "failed")
+        self.assertEqual(attempts[4]["error_code"], "timeout")
+        self.assertEqual(
+            [row for row in self.client.get(f"{url}/attempts").json() if row["source"] == "europe_pmc"],
+            attempts,
+        )
+        candidates = self.client.get(f"{url}/candidates").json()
+        self.assertEqual(len(candidates), 3)
+        arxiv_candidate = next(row for row in candidates if row["paper"]["arxiv_ids"])
+        self.assertEqual(arxiv_candidate["paper"]["arxiv_ids"], ["2401.01234"])
+        self.assertEqual(len(arxiv_candidate["provenance"]), 5)
+        arxiv.search.assert_called_with("Review this plan?")
+        candidate = next(row for row in candidates if row["paper"]["pmids"])
+        preprint = next(row for row in candidates if row["paper"]["europe_pmc_ids"])
+        self.assertEqual(preprint["paper"]["europe_pmc_ids"], ["PPR:PPR123"])
+        self.assertEqual(len(preprint["provenance"]), 2)
+        self.assertIsNone(preprint["provenance"][0]["pmid"])
+        self.assertEqual(preprint["provenance"][0]["source_collection"], "PPR")
+        self.assertEqual(preprint["provenance"][0]["source_record_id"], "PPR123")
+        self.assertEqual(candidate["paper"]["normalized_doi"], "10.1234/example")
+        self.assertEqual(candidate["paper"]["pmids"], ["111", "222"])
+        self.assertEqual(
+            [discovery["attempt_id"] for discovery in candidate["provenance"]],
+            [attempt["id"] for attempt in attempts[:3]],
+        )
+        app.dependency_overrides[get_caller_id] = uuid4
+        self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
+
+    def test_search_reads_history_across_plan_versions(self):
+        from app.module_planning.models import ResearchPlan
+        from app.module_search import repository as search
+
+        run, _, approval = self._create_pending_approval()
+        run_id = UUID(run["id"])
+        first_plan_id = UUID(approval["snapshot"]["plan_id"])
+        url = f"/api/v1/runs/{run_id}/search"
+        for endpoint in ("attempts", "candidates"):
+            empty = self.client.get(f"{url}/{endpoint}")
+            self.assertEqual(empty.status_code, 200)
+            self.assertEqual(empty.json(), [])
+
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db, db.begin():
+            second_plan = ResearchPlan(
+                run_id=run_id, version=2, subquestions=[], criteria={},
+                queries=["Second query"], sources=["arxiv"],
+            )
+            db.add(second_plan)
+            db.flush()
+            expected = {first_plan_id, second_plan.id}
+            for plan_id in (first_plan_id, second_plan.id):
+                attempt = search.insert_attempt(db, plan_id=plan_id, source="arxiv", query="graph")
+                search.store_hits(
+                    db, attempt=attempt,
+                    hits=[SearchHit(None, "Example", [], arxiv_id="2401.01234")],
+                )
+
+        for endpoint in ("attempts", "candidates"):
+            response = self.client.get(f"{url}/{endpoint}")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual({UUID(row["plan_id"]) for row in response.json()}, expected)
+
+        app.dependency_overrides[get_caller_id] = uuid4
+        for endpoint in ("attempts", "candidates"):
+            self.assertEqual(self.client.get(f"{url}/{endpoint}").status_code, 404)
+
+    def test_search_discards_results_when_approved_plan_changes_during_io(self):
+        from app.module_planning.models import ResearchPlan
+
+        run, _, approval = self._create_pending_approval()
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        def change_plan(query):
+            with Session(self.connection, join_transaction_mode="create_savepoint") as db, db.begin():
+                db.add(ResearchPlan(
+                    run_id=UUID(run["id"]), version=2, subquestions=[], criteria={},
+                    queries=["Changed plan"], sources=["europe_pmc"],
+                ))
+            return [SearchHit("333", "Stale result", [])]
+
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.side_effect = change_plan
+        url = f"/api/v1/runs/{run['id']}/search"
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()[0]["status"], "superseded")
+        self.assertEqual(self.client.get(f"{url}/candidates").json(), [])
+        self.assertEqual(self.client.post(url).status_code, 409)
 
     def test_a1_decision_is_audited_and_replayable(self):
         run, url, approval = self._create_pending_approval()
@@ -194,7 +325,7 @@ class RunsApiTest(TestCase):
         self.assertEqual(plan["version"], 1)
         self.assertEqual(plan["subquestions"], [question])
         self.assertEqual(plan["queries"], [question])
-        self.assertEqual(plan["sources"], [])
+        self.assertEqual(plan["sources"], ["europe_pmc", "arxiv"])
         self.assertIn(question, plan["criteria"]["objective"])
         self.assertTrue(plan["criteria"]["scope"])
         self.assertTrue(plan["criteria"]["inclusion"])

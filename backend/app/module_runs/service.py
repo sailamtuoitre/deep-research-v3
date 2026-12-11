@@ -72,3 +72,14 @@ def record_a1_decision(
             "snapshot_id": str(snapshot_id),
         },
     )
+
+
+def record_search_started(db: Session, *, run: domain.Run, plan_version: int) -> None:
+    next_status = domain.start_search(run.status)
+    update_run_status(db, run_id=run.id, status=next_status)
+    row = db.get_one(ResearchRun, run.id)
+    row.stage = "search"
+    append_run_event(
+        db, run_id=run.id, event_type="search_started", stage="search",
+        actor_id=run.owner_id, payload={"plan_version": plan_version},
+    )
