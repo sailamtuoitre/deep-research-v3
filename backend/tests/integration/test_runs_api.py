@@ -259,10 +259,134 @@ class RunsApiTest(TestCase):
             row = db.get_one(EvidenceRecord, UUID(body["id"]))
             self.assertEqual(row.excerpt, request["excerpt"])
             self.assertEqual(row.locator, locator)
+        gap_url = f"{base}/gap-check/assessments"
+        assessment = self.client.post(gap_url, json={
+            "plan_id": body["plan_id"],
+            "coverage": 1,
+            "evidence_ids": [body["id"], body["id"]],
+            "budget_used": 1,
+            "next_action": "proceed",
+            "reason": "The saved excerpt covers the question.",
+        })
+        self.assertEqual(assessment.status_code, 201, assessment.text)
+        self.assertEqual(assessment.json()["evidence_ids"], [body["id"]])
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{base}/evidence").status_code, 404)
         self.assertEqual(self.client.post(url, json=request).status_code, 404)
 
+
+    def test_gap_check_records_assessment_history_for_the_approved_plan(self):
+        from app.module_Gap_Check.models import GapAssessment
+
+        run, _, approval = self._create_pending_approval()
+        base = f"/api/v1/runs/{run['id']}"
+        url = f"{base}/gap-check/assessments"
+        body = {
+            "plan_id": approval["snapshot"]["plan_id"],
+            "coverage": 0.25,
+            "missing_evidence": ["Long-term outcome"],
+            "contradictions": ["Different outcome definitions"],
+            "budget_used": 2,
+            "next_action": "return_to_search",
+            "reason": "  Find evidence on the long-term outcome.  ",
+        }
+        self.assertEqual(self.client.get(url).json(), [])
+        self.assertEqual(self.client.post(url, json=body).status_code, 409)
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.return_value = []
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = []
+
+        response = self.client.post(f"{base}/search")
+        self.assertEqual(response.status_code, 201, response.text)
+        for invalid in ({"reason": " "}, {"coverage": 1.1}, {"budget_used": -1}, {"next_action": "other"}):
+            self.assertEqual(self.client.post(url, json={**body, **invalid}).status_code, 422)
+        for conflict in ({"plan_id": str(uuid4())}, {"evidence_ids": [str(uuid4())]}):
+            self.assertEqual(self.client.post(url, json={**body, **conflict}).status_code, 409)
+
+        for invalid_reason in ({key: value for key, value in body.items() if key != "reason"},
+                               {**body, "reason": " "}):
+            response = self.client.post(url, json=invalid_reason)
+            self.assertEqual(response.status_code, 422)
+            self.assertIn(["body", "reason"], [error["loc"] for error in response.json()["detail"]])
+        self.assertEqual(self.client.get(url).json(), [])
+
+        history = []
+        for iteration, action in enumerate(("return_to_search", "return_to_a1", "create_draft", "proceed"), 1):
+            payload = {**body, "next_action": action}
+            if iteration == 2:
+                del payload["missing_evidence"], payload["contradictions"]
+            response = self.client.post(url, json=payload)
+            self.assertEqual(response.status_code, 201, response.text)
+            self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
+            row = response.json()
+            self.assertEqual(set(row), set(body) | {"id", "iteration", "actor_id", "created_at", "evidence_ids"})
+            for key in ("id", "plan_id", "actor_id"):
+                self.assertIsInstance(row[key], str)
+                UUID(row[key])
+            self.assertEqual(row["evidence_ids"], [])
+            self.assertEqual(row["missing_evidence"], payload.get("missing_evidence", []))
+            self.assertEqual(row["contradictions"], payload.get("contradictions", []))
+            self.assertIs(type(row["iteration"]), int)
+            self.assertIs(type(row["coverage"]), float)
+            self.assertIs(type(row["budget_used"]), int)
+            self.assertEqual(row["iteration"], iteration)
+            self.assertEqual(row["next_action"], action)
+            self.assertEqual(row["reason"], body["reason"].strip())
+            self.assertEqual(row["plan_id"], body["plan_id"])
+            self.assertEqual(row["actor_id"], str(self.caller_id))
+            self.assertIsNotNone(datetime.fromisoformat(row["created_at"]).utcoffset())
+            history.append(row)
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
+        self.assertEqual(response.json(), history)
+        with Session(self.connection) as db:
+            saved = db.get_one(GapAssessment, UUID(history[0]["id"]))
+            self.assertEqual(saved.reason, history[0]["reason"])
+            self.assertEqual(saved.missing_evidence, body["missing_evidence"])
+            self.assertEqual(saved.contradictions, body["contradictions"])
+
+        app.dependency_overrides[get_caller_id] = uuid4
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url, json=body).status_code, 404)
+
+    def test_gap_check_lists_history_by_plan_version_and_iteration(self):
+        from app.module_Gap_Check.models import GapAssessment
+        from app.module_planning.models import ResearchPlan
+
+        run, _, approval = self._create_pending_approval()
+        _, _, other_approval = self._create_pending_approval()
+        first_plan_id = UUID(approval["snapshot"]["plan_id"])
+        other_plan_id = UUID(other_approval["snapshot"]["plan_id"])
+        second_plan_id = uuid4()
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db, db.begin():
+            db.add(ResearchPlan(
+                id=second_plan_id, run_id=UUID(run["id"]), version=2, subquestions=[],
+                criteria={}, queries=[], sources=[],
+            ))
+            db.flush()
+            for plan_id, iteration in (
+                (second_plan_id, 1), (first_plan_id, 2), (other_plan_id, 1), (first_plan_id, 1),
+            ):
+                db.add(GapAssessment(
+                    plan_id=plan_id, iteration=iteration, coverage=0.5, missing_evidence=[],
+                    contradictions=[], evidence_ids=[], budget_used=1, next_action="return_to_search",
+                    reason="Find more evidence.", actor_id=self.caller_id,
+                ))
+
+        response = self.client.get(f"/api/v1/runs/{run['id']}/gap-check/assessments")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            [(row["plan_id"], row["iteration"]) for row in response.json()],
+            [(str(first_plan_id), 1), (str(first_plan_id), 2), (str(second_plan_id), 1)],
+        )
 
     def test_reading_arxiv_cites_pdf_page_and_hash(self):
         from hashlib import sha256

@@ -4,6 +4,7 @@ from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import engine
 from app.module_Approval import models as approval_models  # noqa: F401
+from app.module_Gap_Check import models as gap_check_models  # noqa: F401
 from app.module_planning import models as planning_models  # noqa: F401
 from app.module_Reading import models as reading_models  # noqa: F401
 from app.module_runs import models as runs_models  # noqa: F401

@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 
 from app.module_Approval.router import router as approval_router
+from app.module_Gap_Check.router import router as gap_check_router
 
 from app.module_planning.router import router as planning_router
 from app.module_Reading.router import router as reading_router
@@ -15,3 +16,4 @@ app.include_router(approval_router)
 app.include_router(search_router)
 app.include_router(screening_router)
 app.include_router(reading_router)
+app.include_router(gap_check_router)
