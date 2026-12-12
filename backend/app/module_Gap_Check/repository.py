@@ -24,3 +24,10 @@ def list_assessments(db: Session, *, plan_ids: list[UUID]) -> list[GapAssessment
     return list(db.scalars(
         select(GapAssessment).where(GapAssessment.plan_id.in_(plan_ids))
     ))
+
+
+def find_latest_assessment(db: Session, *, plan_id: UUID) -> GapAssessment | None:
+    return db.scalar(
+        select(GapAssessment).where(GapAssessment.plan_id == plan_id)
+        .order_by(GapAssessment.iteration.desc()).limit(1)
+    )

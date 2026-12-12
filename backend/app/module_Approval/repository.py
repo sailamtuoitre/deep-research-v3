@@ -7,19 +7,19 @@ from sqlalchemy.orm import Session
 from .models import ApprovalDecision, ApprovalRequest, ApprovalSnapshot
 
 
-def list_requests(db: Session, run_id: UUID) -> list[ApprovalRequest]:
+def list_requests(db: Session, run_id: UUID, *, gate: str = "A1") -> list[ApprovalRequest]:
     stmt = (
         select(ApprovalRequest)
-        .where(ApprovalRequest.run_id == run_id, ApprovalRequest.gate == "A1")
+        .where(ApprovalRequest.run_id == run_id, ApprovalRequest.gate == gate)
         .order_by(ApprovalRequest.created_at, ApprovalRequest.id)
     )
     return list(db.scalars(stmt))
 
 
-def find_pending(db: Session, run_id: UUID) -> ApprovalRequest | None:
+def find_pending(db: Session, run_id: UUID, *, gate: str = "A1") -> ApprovalRequest | None:
     stmt = select(ApprovalRequest).where(
         ApprovalRequest.run_id == run_id,
-        ApprovalRequest.gate == "A1",
+        ApprovalRequest.gate == gate,
         ApprovalRequest.status == "pending",
     )
     return db.scalars(stmt).one_or_none()
@@ -43,10 +43,10 @@ def find_approved_snapshot(
 
 def insert_request(
     db: Session, *, run_id: UUID, plan_id: UUID, plan_version: int,
-    run_state_version: int, payload: dict[str, Any], digest: str,
+    run_state_version: int, payload: dict[str, Any], digest: str, gate: str = "A1",
 ) -> ApprovalRequest:
     row = ApprovalRequest(
-        run_id=run_id, gate="A1", status="pending",
+        run_id=run_id, gate=gate, status="pending",
         snapshot=ApprovalSnapshot(
             plan_id=plan_id, plan_version=plan_version, run_state_version=run_state_version,
             payload=payload, content_hash=digest,
@@ -59,7 +59,7 @@ def insert_request(
 
 def find_request(db: Session, approval_id: UUID) -> ApprovalRequest | None:
     stmt = select(ApprovalRequest).where(
-        ApprovalRequest.id == approval_id, ApprovalRequest.gate == "A1"
+        ApprovalRequest.id == approval_id
     ).execution_options(populate_existing=True)
     return db.scalars(stmt).one_or_none()
 
@@ -78,3 +78,18 @@ def insert_decision(
     db.add(row)
     db.flush()
     return row
+
+
+def find_evidence_request(
+    db: Session, *, run_id: UUID, digest: str, run_state_version: int,
+) -> ApprovalRequest | None:
+    return db.scalar(
+        select(ApprovalRequest)
+        .join(ApprovalSnapshot, ApprovalSnapshot.id == ApprovalRequest.snapshot_id)
+        .where(
+            ApprovalRequest.run_id == run_id, ApprovalRequest.gate == "A2",
+            ApprovalRequest.status != "superseded", ApprovalSnapshot.content_hash == digest,
+            ApprovalSnapshot.run_state_version == run_state_version,
+        )
+        .limit(1)
+    )

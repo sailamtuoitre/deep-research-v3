@@ -1,7 +1,22 @@
+from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
 import json
 from typing import Any
+from uuid import UUID
+
+
+@dataclass(frozen=True)
+class ApprovedEvidence:
+    id: UUID
+    excerpt: str
+
+
+@dataclass(frozen=True)
+class ApprovedEvidenceSnapshot:
+    id: UUID
+    plan_id: UUID
+    evidence: tuple[ApprovedEvidence, ...]
 
 
 class Decision(str, Enum):

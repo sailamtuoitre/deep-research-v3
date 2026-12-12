@@ -10,6 +10,7 @@ from app.module_Reading import models as reading_models  # noqa: F401
 from app.module_runs import models as runs_models  # noqa: F401
 from app.module_screening import models as screening_models  # noqa: F401
 from app.module_search import models as search_models  # noqa: F401
+from app.module_synthesis import models as synthesis_models  # noqa: F401
 
 
 def run_migrations_offline() -> None:

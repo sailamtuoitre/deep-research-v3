@@ -270,6 +270,97 @@ class RunsApiTest(TestCase):
         })
         self.assertEqual(assessment.status_code, 201, assessment.text)
         self.assertEqual(assessment.json()["evidence_ids"], [body["id"]])
+        a2_url = f"{base}/approvals/a2"
+        findings_url = f"{base}/synthesis/findings"
+        self.assertEqual(self.client.post(
+            findings_url, json={"evidence_snapshot_id": approval["snapshot_id"]},
+        ).status_code, 409)
+        response = self.client.post(a2_url)
+        self.assertEqual(response.status_code, 201, response.text)
+        stale_a2 = response.json()
+        self.assertEqual(stale_a2["snapshot"]["payload"]["evidence"], [body])
+        self.assertEqual(self.client.post(a2_url).status_code, 200)
+        self.assertEqual(self.client.post(gap_url, json=assessment.json()).status_code, 201)
+        self.assertEqual(self.client.post(
+            f"/api/v1/approvals/{stale_a2['id']}/decision",
+            json={"snapshot_id": stale_a2["snapshot_id"], "decision": "approve"},
+        ).status_code, 409)
+
+        response = self.client.post(a2_url)
+        self.assertEqual(response.status_code, 201, response.text)
+        a2 = response.json()
+        handoff = {"evidence_snapshot_id": a2["snapshot_id"]}
+        self.assertEqual(self.client.post(findings_url, json=handoff).status_code, 409)
+        response = self.client.post(
+            f"/api/v1/approvals/{a2['id']}/decision",
+            json={"snapshot_id": a2["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        from app.module_Approval.domain import ApprovedEvidence, ApprovedEvidenceSnapshot
+        from app.module_Approval.evidence import get_approved_snapshot
+        from app.module_runs.service import get_run
+
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db:
+            research_run = get_run(db, caller_id=self.caller_id, run_id=UUID(run["id"]))
+            approved = get_approved_snapshot(db, run=research_run, snapshot_id=UUID(a2["snapshot_id"]))
+        self.assertEqual(approved, ApprovedEvidenceSnapshot(
+            id=UUID(a2["snapshot_id"]),
+            plan_id=UUID(body["plan_id"]),
+            evidence=(ApprovedEvidence(id=UUID(body["id"]), excerpt=body["excerpt"]),),
+        ))
+
+        for result, evidence_id in [("Nine samples", body["id"]), (body["excerpt"], str(uuid4()))]:
+            response = self.client.post(findings_url, json={
+                **handoff, "findings": [{"extracted_result": result, "evidence_ids": [evidence_id]}],
+            })
+            self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.client.get(findings_url).json(), [])
+
+        response = self.client.post(findings_url, json=handoff)
+        self.assertEqual(response.status_code, 201, response.text)
+        finding_set = response.json()
+        self.assertEqual(finding_set["status"], "current")
+        self.assertEqual(finding_set["findings"], [{
+            "extracted_result": body["excerpt"], "evidence_ids": [body["id"]],
+            "interpretation": None, "interpretation_status": None,
+        }])
+        replay = self.client.post(findings_url, json=handoff)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json(), finding_set)
+        self.assertEqual(self.client.get(findings_url).json(), [finding_set])
+        self.assertEqual(self.client.post(screening, json={**decision, "decision": "exclude"}).status_code, 201)
+        self.assertEqual(self.client.post(findings_url, json=handoff).status_code, 409)
+        response = self.client.get(findings_url)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), [{**finding_set, "status": "stale"}])
+
+        self.assertEqual(self.client.post(screening, json=decision).status_code, 201)
+        response = self.client.post(a2_url)
+        self.assertEqual(response.status_code, 201, response.text)
+        new_a2 = response.json()
+        response = self.client.post(
+            f"/api/v1/approvals/{new_a2['id']}/decision",
+            json={"snapshot_id": new_a2["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        finding = {
+            "extracted_result": body["excerpt"], "evidence_ids": [body["id"]],
+            "interpretation": "The method improved accuracy by 30%.",
+        }
+        new_handoff = {"evidence_snapshot_id": new_a2["snapshot_id"]}
+        self.assertEqual(self.client.post(findings_url, json={
+            **new_handoff, "findings": [{**finding, "interpretation_status": "verified"}],
+        }).status_code, 422)
+        response = self.client.post(findings_url, json={**new_handoff, "findings": [finding]})
+        self.assertEqual(response.status_code, 201, response.text)
+        current = response.json()
+        self.assertEqual(current["status"], "current")
+        self.assertEqual(current["findings"], [{**finding, "interpretation_status": "unverified"}])
+        by_id = {item["id"]: item for item in self.client.get(findings_url).json()}
+        self.assertEqual(by_id, {
+            finding_set["id"]: {**finding_set, "status": "stale"},
+            current["id"]: current,
+        })
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{base}/evidence").status_code, 404)
         self.assertEqual(self.client.post(url, json=request).status_code, 404)

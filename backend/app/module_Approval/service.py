@@ -71,12 +71,17 @@ def create_request(db: Session, *, caller_id: UUID, run_id: UUID) -> tuple[Appro
         return _response(request, True), True
 
 
-def list_requests(db: Session, *, caller_id: UUID, run_id: UUID) -> list[ApprovalResponse]:
+def list_requests(
+    db: Session, *, caller_id: UUID, run_id: UUID, gate: str = "A1",
+) -> list[ApprovalResponse]:
+    from . import evidence
+
     run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
     plan = _current_plan(db, run)
     return [
-        _response(request, _is_current(request, run, plan))
-        for request in repository.list_requests(db, run.id)
+        _response(request, evidence.is_current(db, request, run) if gate == "A2"
+                  else _is_current(request, run, plan))
+        for request in repository.list_requests(db, run.id, gate=gate)
     ]
 
 
@@ -106,8 +111,13 @@ def submit_decision(
                 update={"status": request.status}
             )
 
-        plan = _current_plan(db, run)
-        if not _is_current(request, run, plan):
+        from . import evidence
+
+        is_current = (
+            evidence.is_current(db, request, run) if request.gate == "A2"
+            else _is_current(request, run, _current_plan(db, run))
+        )
+        if not is_current:
             raise ApprovalConflict("Approval request or snapshot is no longer current.")
 
         request.status = body.decision.status
@@ -115,10 +125,11 @@ def submit_decision(
             db, approval_id=approval_id, actor_id=caller_id,
             decision=body.decision.value, reason=body.reason,
         )
-        runs.record_a1_decision(
-            db, run=run, decision=body.decision.value, plan_version=request.snapshot.plan_version,
-            approval_id=approval_id, snapshot_id=request.snapshot_id, actor_id=caller_id,
-        )
+        if request.gate == "A1":
+            runs.record_a1_decision(
+                db, run=run, decision=body.decision.value, plan_version=request.snapshot.plan_version,
+                approval_id=approval_id, snapshot_id=request.snapshot_id, actor_id=caller_id,
+            )
         return ApprovalDecisionResponse.model_validate(decision).model_copy(
             update={"status": request.status}
         )
