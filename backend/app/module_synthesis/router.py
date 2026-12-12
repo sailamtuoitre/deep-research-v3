@@ -13,7 +13,7 @@ from . import service
 from .domain import SynthesisConflict
 from .schemas import FindingsCreate, FindingsResponse
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}/synthesis", tags=["synthesis"])
+router = APIRouter(prefix="/runs/{run_id}/synthesis", tags=["synthesis"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

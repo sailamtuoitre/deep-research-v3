@@ -11,7 +11,7 @@ from . import service
 from .domain import RunRuleViolation
 from .schemas import CreateRunRequest, RunResponse
 
-router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
+router = APIRouter(prefix="/runs", tags=["runs"])
 
 
 def get_caller_id(

@@ -12,7 +12,7 @@ from app.module_runs.service import RunNotFound
 from . import service
 from .schemas import PlanResponse
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}/plans", tags=["planning"])
+router = APIRouter(prefix="/runs/{run_id}/plans", tags=["planning"])
 
 
 @router.post(

@@ -16,7 +16,7 @@ from .domain import FullTextError, ReadingConflict
 from .ports import FullTextProvider
 from .schemas import EvidenceCreate, EvidenceResponse, FullTextResponse
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}", tags=["reading"])
+router = APIRouter(prefix="/runs/{run_id}", tags=["reading"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

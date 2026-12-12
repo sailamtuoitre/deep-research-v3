@@ -13,7 +13,7 @@ from . import service
 from .domain import CandidateNotFound, ScreeningConflict
 from .schemas import CriteriaResponse, DecisionCreate, DecisionResponse
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}/screening", tags=["screening"])
+router = APIRouter(prefix="/runs/{run_id}/screening", tags=["screening"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

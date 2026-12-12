@@ -16,7 +16,7 @@ from .domain import SearchConflict
 from .ports import SearchSourcePort
 from .schemas import AttemptResponse, CandidateResponse
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}/search", tags=["search"])
+router = APIRouter(prefix="/runs/{run_id}/search", tags=["search"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

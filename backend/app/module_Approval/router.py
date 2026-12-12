@@ -12,7 +12,7 @@ from . import evidence, service
 from .domain import ApprovalConflict
 from .schemas import ApprovalDecisionResponse, ApprovalResponse, SubmitDecisionRequest
 
-router = APIRouter(prefix="/api/v1", tags=["approval"])
+router = APIRouter(tags=["approval"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

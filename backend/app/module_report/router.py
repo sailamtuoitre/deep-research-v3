@@ -14,7 +14,7 @@ from .domain import ReportConflict
 from .schemas import ReportCreate, ReportResponse
 
 
-router = APIRouter(prefix="/api/v1/runs/{run_id}/report", tags=["report"])
+router = APIRouter(prefix="/runs/{run_id}/report", tags=["report"])
 Caller = Annotated[UUID, Depends(get_caller_id)]
 Database = Annotated[Session, Depends(get_db)]
 

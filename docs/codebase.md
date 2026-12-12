@@ -1,6 +1,6 @@
 # Deep Research V3 — Bản đồ codebase
 
-> Hướng dẫn đặt code theo [kiến trúc Modular Monolith][architecture]. [schemas.md](schemas.md) mô tả bảng, DTO và trạng thái nghiệp vụ tương ứng.
+> Hướng dẫn đặt code theo [kiến trúc Modular Monolith][architecture]. [schemas.md](schemas.md) mô tả bảng, DTO và trạng thái nghiệp vụ tương ứng. Vị trí code và hợp đồng bàn giao của agent được mô tả ở mục 4.3.
 
 ## 1. Trạng thái checkout khi soạn tài liệu
 
@@ -12,13 +12,15 @@
 | [backend/alembic.ini](../backend/alembic.ini) | Trỏ đến `backend/app/alembic/`, nơi đặt `env.py`, template revision và các revision trong `versions/`. |
 | `backend/app/db/` | Đã có `base.py` và `session.py`. Cấu hình session và tích hợp migration thuộc Phase 0. |
 | `backend/app/module_planning/` | Tạo plan phiên bản đầu và liệt kê các phiên bản plan của run. |
-| `backend/app/module_Approval/` | Tạo và liệt kê yêu cầu duyệt A1, ghi quyết định và kiểm tra plan được trình duyệt còn hiện hành. |
+| `backend/app/module_Approval/` | Quản lý yêu cầu A1 cho plan và A2 cho snapshot evidence, ghi quyết định và kiểm tra yêu cầu còn hiện hành. |
+| [`backend/app/api/v1/router.py`](../backend/app/api/v1/router.py) | Đăng ký các router Runs, Planning, Approval, Search, Screening, Reading, Gap Check, Synthesis và Report. |
+| Multi-agent và workflow | Ba `agent.py`, `shared/llm.py` và `backend/app/workflow/` là các phần dự kiến bổ sung. |
 
 Kiểm chứng kết nối DB, migration và health endpoint là điều kiện hoàn thành Phase 0.
 
 ## 2. Cây thư mục dự kiến
 
-Cây này kết hợp mã nguồn hiện có với cấu trúc đích. FastAPI đã đăng ký router riêng cho Planning và Approval trong `main.py`. Các module ở những giai đoạn sau và workflow vẫn là cấu trúc đích.
+Cây này kết hợp mã nguồn hiện có với cấu trúc đích. Các mục ghi **dự kiến** trong cây đánh dấu phần tích hợp multi-agent và module Study Design.
 
 ```text
 deep-research-v3/
@@ -26,6 +28,7 @@ deep-research-v3/
 ├── docs/
 │   ├── architecture (1).md
 │   ├── codebase.md
+│   ├── implement-agent..md
 │   └── schemas.md
 └── backend/
     ├── README.md
@@ -50,25 +53,29 @@ deep-research-v3/
     │   │   ├── base.py
     │   │   └── session.py
     │   ├── shared/
-    │   │   ├── llm.py
+    │   │   ├── llm.py                # dự kiến
     │   │   ├── events.py
     │   │   └── types.py
     │   ├── api/v1/router.py
     │   ├── module_runs/
     │   ├── module_planning/
+    │   │   └── agent.py              # dự kiến
     │   ├── module_search/
     │   ├── module_screening/
-    │   ├── module_reading/
-    │   ├── module_gap_check/
+    │   │   └── agent.py              # dự kiến
+    │   ├── module_Reading/
+    │   │   └── agent.py              # dự kiến
+    │   ├── module_Gap_Check/
     │   ├── module_Approval/
     │   ├── module_synthesis/
     │   ├── module_report/
-    │   ├── module_study_design/
-    │   └── workflow/
+    │   ├── module_study_design/     # dự kiến
+    │   └── workflow/               # dự kiến
     │       ├── graph.py
     │       ├── state.py
     │       ├── nodes.py
-    │       └── transitions.py
+    │       ├── transitions.py
+    │       └── cli.py
     └── tests/
         ├── unit/
         ├── integration/
@@ -88,6 +95,7 @@ deep-research-v3/
 | `domain.py` | Entity, value object, trạng thái và quy tắc nghiệp vụ thuần Python. |
 | `service.py` | Thực hiện use case, kiểm tra quyền và trạng thái hiện hành, điều phối ports và transaction qua dependency. Công khai input/output cho bên gọi. |
 | `ports.py` | Protocol cho repository, provider hoặc capability bên ngoài mà service cần. |
+| `agent.py` (dự kiến) | Contract, prompt và kiểm tra cấu trúc đề xuất của agent trong module. |
 | `exceptions.py` | Lỗi nghiệp vụ đặc thù của module, ví dụ xung đột plan version. |
 | `models.py` | Bảng SQLAlchemy, quan hệ và ràng buộc persistence. |
 | `repository.py` | Thực hiện persistence port, ánh xạ ORM với domain và DTO. Commit thuộc service hoặc unit of work. |
@@ -102,11 +110,11 @@ Tạo file khi có trách nhiệm cụ thể. Module nội bộ có thể chỉ 
 
 | Module | Đọc trước | Trách nhiệm |
 |---|---|---|
-| Runs | `module_runs/domain.py`, `module_runs/service.py` | Tạo, đọc, hủy run, kiểm tra transition và ghi lịch sử. |
+| Runs | `module_runs/domain.py`, `module_runs/service.py` | Tạo, đọc run và ghi chuyển tiếp hiện có. Use case hủy run đang thực thi thuộc kế hoạch workflow. |
 | Search | `module_search/service.py`, `module_search/ports.py` | Tìm theo plan đã duyệt, theo dõi attempt, hợp nhất định danh và lưu provenance. |
 | Screening | `module_screening/service.py` | Áp tiêu chí đã duyệt và lưu quyết định cùng lý do. |
-| Reading | `module_reading/service.py`, `module_reading/ports.py` | Lấy full text và trích dẫn bằng chứng có locator, version/hash và trạng thái verification. |
-| Gap Check | `module_gap_check/domain.py`, `module_gap_check/service.py` | Kiểm coverage, mâu thuẫn, phạm vi và budget trước khi chọn bước kế tiếp. |
+| Reading | `module_Reading/service.py`, `module_Reading/ports.py` | Lấy full text và trích dẫn bằng chứng có locator, version/hash và trạng thái verification. |
+| Gap Check | `module_Gap_Check/domain.py`, `module_Gap_Check/service.py` | Kiểm coverage, mâu thuẫn, phạm vi và budget trước khi chọn bước kế tiếp. |
 | Synthesis | `module_synthesis/service.py` | Tạo findings từ snapshot đã qua A2 và kiểm từng claim thực nghiệm có evidence hỗ trợ. |
 | Report | `module_report/service.py` | Xuất draft hoặc reviewed với references và limitations. |
 | Study Design | `module_study_design/` khi mở rộng | Đề xuất protocol từ khoảng trống nghiên cứu. Module nằm ngoài đường găng MVP. |
@@ -125,7 +133,7 @@ Planning sở hữu nội dung plan và phiên bản plan của từng run. Code
 
 ### 4.2. Approval — `module_Approval/`
 
-Approval sở hữu snapshot, yêu cầu duyệt và quyết định của reviewer. Với A1, service hiện đọc phiên bản plan hiện hành qua `module_planning.repository.find_current_plan` và dùng `PlanResponse` để tạo dữ liệu snapshot. Khi nhận quyết định, service kiểm tra yêu cầu còn ứng với plan hiện hành. A2 dùng snapshot bằng chứng trong cấu trúc đích.
+Approval sở hữu snapshot, yêu cầu duyệt và quyết định của reviewer. Với A1, service hiện đọc phiên bản plan hiện hành qua `module_planning.repository.find_current_plan` và dùng `PlanResponse` để tạo dữ liệu snapshot. Khi nhận quyết định, service kiểm tra yêu cầu còn ứng với plan hiện hành. A2 hiện tạo snapshot bằng chứng từ Gap Check và các quyết định screening tương ứng qua [`evidence.py`](../backend/app/module_Approval/evidence.py).
 
 | File | Trách nhiệm |
 |---|---|
@@ -133,6 +141,30 @@ Approval sở hữu snapshot, yêu cầu duyệt và quyết định của revie
 | `domain.py` | Định nghĩa quyết định, lỗi xung đột và hàm băm nội dung snapshot. |
 | `models.py`, `repository.py` | Lưu snapshot, yêu cầu duyệt và quyết định. |
 | `router.py`, `schemas.py` | Cung cấp API tạo và liệt kê yêu cầu, nhận quyết định và trả DTO duyệt. |
+
+### 4.3. Multi-agent — các thành phần dự kiến
+
+Một **agent** là thành phần trong module nghiệp vụ dùng model để tạo đề xuất có kiểu dữ liệu cho một nhiệm vụ. Agent nhận ngữ cảnh đã được service chuẩn bị và trả DTO đề xuất hoặc lỗi có kiểu. Ba agent đầu tiên chạy theo thứ tự do workflow điều phối. Cả ba có thể dùng chung model thông qua `LLMPort`.
+
+| Agent dự kiến | Đầu vào do backend chuẩn bị | Đầu ra agent | Bàn giao qua service |
+|---|---|---|---|
+| `module_planning/agent.py` | Câu hỏi, nguồn hỗ trợ và giới hạn truy vấn. Khi sửa plan, thêm plan hiện hành và lý do yêu cầu sửa. | `PlanProposal` gồm câu hỏi con, tiêu chí, truy vấn và nguồn. | Planning kiểm tra đề xuất và lưu plan theo phiên bản. Workflow chuyển `plan_id` và `plan_version` sang Approval để tạo yêu cầu A1. |
+| `module_screening/agent.py` | Candidate thuộc plan A1, title/abstract và danh sách criterion ID hợp lệ. | `ScreeningProposal` gồm `decision`, `criterion_ids` và `reason`. Có thể trả `uncertain` khi thiếu thông tin. | Screening kiểm tra tiêu chí, quyền và ngữ cảnh hiện hành, rồi lưu quyết định có audit. Reading chỉ nhận candidate có quyết định mới nhất là `include`. |
+| `module_Reading/agent.py` | Candidate được include, passage từ một bản full text cố định và ID từng passage. | Danh sách `EvidenceProposal` gồm passage ID, excerpt và liên kết câu hỏi con, hoặc lý do thiếu dữ liệu. | Reading ánh xạ ID sang locator và hash của bản nguồn, đối chiếu excerpt rồi lưu. Gap Check nhận `evidence_id` đã lưu cùng thông tin về nguồn thiếu. |
+
+Ví dụ, Reading agent chọn passage `p12` và trả một câu trích. Service đối chiếu câu đó với đúng passage đã cung cấp, lấy `paragraph` cho JATS hoặc `page` cho PDF, rồi ghi `EvidenceRecord` cùng `source_hash`. `source_verified` xác nhận đoạn trích khớp nguồn. Gap Check và reviewer đánh giá mức hỗ trợ của đoạn trích đối với câu hỏi nghiên cứu.
+
+| Vị trí dự kiến dưới `backend/app/` | Trách nhiệm |
+|---|---|
+| `module_*/agent.py` | Giữ contract đầu vào/đầu ra, prompt đặc thù và kiểm tra cấu trúc proposal. Model nhận tài liệu dưới dạng dữ liệu. Quyền truy cập, chuyển trạng thái và approval thuộc các service. |
+| `shared/llm.py` và `shared/adapters/` | Khai báo `LLMPort` và adapter gọi model. Adapter được inject khi lắp workflow, xử lý timeout và chuyển lỗi provider về hợp đồng dùng chung. |
+| `workflow/graph.py` và `workflow/transitions.py` | Nối các node LangGraph, dừng tại A1/A2 và chọn cạnh từ kết quả nghiệp vụ đã được backend kiểm tra. |
+| `workflow/nodes.py` và `workflow/state.py` | Gọi public service và truyền ID/DTO. State giữ các ID và tiến độ thực thi như `run_id`, plan/version, stage, iteration và approval/snapshot ID. |
+| `workflow/cli.py` | Lắp dependencies và chạy hoặc tiếp tục workflow cho một run local. Khi resume, đọc lại trạng thái nghiệp vụ từ PostgreSQL và kiểm tra yêu cầu duyệt còn hiệu lực. |
+
+Các service sở hữu kiểm tra quyền, quy tắc nghiệp vụ, transaction và audit. Với bước gọi model, service chốt ngữ cảnh trong transaction ngắn, gọi agent ngoài transaction rồi kiểm tra lại plan, run version và dữ liệu liên quan trước khi commit. Workflow chuyển ID hoặc DTO kết quả đã được service xác nhận giữa các bước. Các node dùng chung public service với API.
+
+Search dùng provider adapter trên plan đã qua A1. Gap Check áp quy tắc coverage và budget để quyết định bước tiếp theo. Approval lưu quyết định của reviewer trên snapshot. Synthesis và Report tiếp tục dùng các service hiện có. [Kế hoạch tích hợp multi-agent](implement-agent..md) mô tả các mốc triển khai, retry, resume và kiểm thử theo từng vai trò.
 
 ## 5. Luồng gọi và ranh giới transaction
 
@@ -142,7 +174,7 @@ Approval sở hữu snapshot, yêu cầu duyệt và quyết định của revie
 4. **Xử lý khoảng trống.** Khi còn budget và phạm vi giữ nguyên, quay lại Search. Khi cần sửa phạm vi, tạo plan version mới và quay lại A1. Khi thiếu bằng chứng và hết budget, chuyển sang nhánh báo cáo draft.
 5. **Duyệt A2 và xuất báo cáo.** Approval kiểm snapshot evidence. Synthesis chỉ dùng evidence từ snapshot đã qua A2. Report ghi references, limitations và trạng thái tương ứng.
 
-`workflow/graph.py` nối nodes và checkpoint. `nodes.py` chuyển ID/DTO cho các service. `transitions.py` chọn cạnh dựa trên kết quả use case, ví dụ quay lại Search theo kết quả Gap Check. `state.py` khai báo trạng thái thực thi tối thiểu. Khi resume, node tải lại business state từ PostgreSQL. Đọc run, danh sách plan và báo cáo có thể đi từ API thẳng vào service.
+Luồng workflow dự kiến dùng các điểm nối ở mục 4.3. API đọc run, danh sách plan và báo cáo gọi trực tiếp service tương ứng.
 
 ## 6. Trình tự triển khai và kiểm thử
 

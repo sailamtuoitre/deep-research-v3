@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from pydantic import PostgresDsn
@@ -18,6 +19,9 @@ class Settings(BaseSettings):
 
     database_url: PostgresDsn
     local_owner_id: UUID | None = None
+    log_level: Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"] = "INFO"
+    env: Literal["dev", "prod"] = "dev"
+    log_json: bool = False
 
 
 @lru_cache(maxsize=1)
