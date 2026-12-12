@@ -361,8 +361,69 @@ class RunsApiTest(TestCase):
             finding_set["id"]: {**finding_set, "status": "stale"},
             current["id"]: current,
         })
+        report_url = f"{base}/report"
+        self.assertEqual(self.client.get(report_url).status_code, 404)
+        self.assertEqual(self.client.post(report_url, json={"status": "reviewed"}).status_code, 422)
+        self.assertEqual(self.client.post(report_url, json={"status": "draft"}).status_code, 409)
+        self.assertEqual(self.client.post(report_url, json={
+            "status": "reviewed", "finding_id": finding_set["id"],
+        }).status_code, 409)
+
+        report_request = {"status": "reviewed", "finding_id": current["id"]}
+        response = self.client.post(report_url, json=report_request)
+        self.assertEqual(response.status_code, 201, response.text)
+        reviewed = response.json()
+        self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
+        self.assertEqual(UUID(reviewed["id"]).version, 4)
+        self.assertIs(type(reviewed["version"]), int)
+        self.assertEqual(reviewed["version"], 1)
+        self.assertEqual(reviewed["status"], "reviewed")
+        self.assertEqual(reviewed["finding_id"], current["id"])
+        self.assertEqual(reviewed["content"]["evidence_snapshot_id"], new_a2["snapshot_id"])
+        self.assertEqual(reviewed["content"]["findings"], current["findings"])
+        self.assertIn("Interpretations are unverified.", reviewed["limitations"])
+        self.assertEqual(reviewed["references"], [{
+            "evidence_id": body["id"],
+            **{key: body[key] for key in ("paper_id", "source_url", "source_version", "source_hash", "locator")},
+        }])
+        replay = self.client.post(report_url, json=report_request)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), reviewed)
+        self.assertEqual(self.client.get(report_url).json(), reviewed)
+
+        response = self.client.post(gap_url, json={
+            "plan_id": body["plan_id"],
+            "coverage": 0,
+            "missing_evidence": ["Independent replication"],
+            "contradictions": ["Studies disagree"],
+            "budget_used": 2,
+            "next_action": "create_draft",
+            "reason": "Search budget exhausted.",
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(self.client.post(report_url, json=report_request).status_code, 409)
+        response = self.client.post(report_url, json={
+            "status": "draft", "limitations": ["Only one source searched."],
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        draft = response.json()
+        self.assertEqual(draft["version"], 2)
+        self.assertEqual(draft["status"], "draft")
+        self.assertIsNone(draft["finding_id"])
+        self.assertEqual(draft["references"], [])
+        self.assertEqual(draft["content"]["findings"], [])
+        self.assertIn("Gap Check: Search budget exhausted.", draft["limitations"])
+        self.assertIn("Missing evidence: Independent replication", draft["limitations"])
+        self.assertIn("Contradiction: Studies disagree", draft["limitations"])
+        self.assertIn("Only one source searched.", draft["limitations"])
+        self.assertEqual(self.client.get(report_url).json(), draft)
+        self.assertEqual(self.client.get(report_url, params={"version": 1}).json(), reviewed)
+        self.assertEqual(self.client.get(report_url, params={"version": 3}).status_code, 404)
+
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{base}/evidence").status_code, 404)
+        self.assertEqual(self.client.get(report_url).status_code, 404)
+        self.assertEqual(self.client.post(report_url, json={"status": "draft"}).status_code, 404)
         self.assertEqual(self.client.post(url, json=request).status_code, 404)
 
 

@@ -1,0 +1,2 @@
+class ReportConflict(ValueError):
+    pass
