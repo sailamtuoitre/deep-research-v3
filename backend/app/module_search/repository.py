@@ -119,7 +119,7 @@ def _resolve_paper(db: Session, hit: SearchHit) -> Paper:
             normalized_doi=doi, pmids=[pmid] if pmid else [],
             europe_pmc_ids=[europe_pmc_id] if europe_pmc_id else [],
             arxiv_ids=[arxiv_id] if arxiv_id else [], title=hit.title,
-            authors=list(hit.authors), published_year=hit.published_year,
+            authors=list(hit.authors), published_year=hit.published_year, abstract=hit.abstract,
         )
         db.add(paper)
         db.flush()
@@ -129,6 +129,8 @@ def _resolve_paper(db: Session, hit: SearchHit) -> Paper:
     if doi and paper.normalized_doi and doi != paper.normalized_doi:
         raise IdentityConflict("The matched paper has a conflicting DOI.")
     paper.normalized_doi = paper.normalized_doi or doi
+    if paper.abstract is None and hit.abstract is not None:
+        paper.abstract = hit.abstract
     if pmid and pmid not in paper.pmids:
         paper.pmids = [*paper.pmids, pmid]
     if europe_pmc_id and europe_pmc_id not in paper.europe_pmc_ids:

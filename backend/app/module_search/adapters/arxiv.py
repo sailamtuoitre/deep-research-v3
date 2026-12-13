@@ -7,7 +7,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 from xml.etree import ElementTree as ET
 
-from ..domain import SearchHit, SearchProviderError, normalize_arxiv_id, provider_timeout_seconds
+from ..domain import SearchHit, SearchProviderError, normalize_abstract, normalize_arxiv_id, provider_timeout_seconds
 
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -57,6 +57,10 @@ def _to_hit(entry: ET.Element) -> SearchHit:
     if url.hostname not in ("arxiv.org", "export.arxiv.org") or not url.path.startswith("/abs/") or not arxiv_id or not title:
         raise ValueError("Invalid arXiv entry")
     published = entry.findtext(f"{_ATOM}published", "").strip()
+    summary = entry.find(f"{_ATOM}summary")
+    abstract = None
+    if summary is not None:
+        abstract = ET.tostring(summary, encoding="unicode") if len(summary) else summary.text
     return SearchHit(
         pmid=None,
         title=title,
@@ -69,4 +73,5 @@ def _to_hit(entry: ET.Element) -> SearchHit:
         doi=entry.findtext(f"{_ARXIV}doi"),
         source_record_id=record_id,
         arxiv_id=arxiv_id,
+        abstract=normalize_abstract(abstract),
     )

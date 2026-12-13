@@ -4,6 +4,7 @@ from collections.abc import Iterable, Sequence
 import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
+from html.parser import HTMLParser
 from os import getenv
 from typing import NamedTuple
 
@@ -34,10 +35,40 @@ class SearchHit:
     source_record_id: str | None = None
     source_collection: str | None = None
     arxiv_id: str | None = None
+    abstract: str | None = None
 
     def __post_init__(self) -> None:
         # Snapshot mutable lists supplied by existing callers.
         object.__setattr__(self, "authors", tuple(self.authors))
+
+
+_ABSTRACT_BLOCK_TAGS = frozenset({"br", "div", "h1", "h2", "h3", "li", "p", "section"})
+
+
+class _AbstractTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _ABSTRACT_BLOCK_TAGS:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _ABSTRACT_BLOCK_TAGS:
+            self.parts.append(" ")
+
+
+def normalize_abstract(value: str | None) -> str | None:
+    if not value:
+        return None
+    parser = _AbstractTextParser()
+    parser.feed(value)
+    parser.close()
+    return " ".join("".join(parser.parts).split()) or None
 
 
 def normalize_doi(value: str | None) -> str | None:

@@ -36,6 +36,7 @@ class Paper(Base):
     europe_pmc_ids: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     arxiv_ids: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     title: Mapped[str] = mapped_column(Text)
+    abstract: Mapped[str | None] = mapped_column(Text)
     authors: Mapped[list[str]] = mapped_column(JSONB)
     published_year: Mapped[int | None]
 

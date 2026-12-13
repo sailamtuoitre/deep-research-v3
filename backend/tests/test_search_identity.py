@@ -1,7 +1,11 @@
+import json
 from dataclasses import replace
+from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
 from app.module_search.adapters.arxiv import _to_hit as arxiv_hit
+from app.module_search.adapters import europe_pmc
 from app.module_search.adapters.europe_pmc import _to_hit as europe_pmc_hit
 from app.module_search.domain import SearchHit, identity_keys, likely_same_work
 
@@ -22,6 +26,7 @@ def test_arxiv_and_europe_pmc_share_normalized_preprint_doi():
                xmlns:arxiv="http://arxiv.org/schemas/atom">
             <id>https://arxiv.org/abs/2401.01234v2</id>
             <title>Preprint</title>
+            <summary>&lt;p&gt; A &amp;amp; B &lt;/p&gt;&lt;p&gt; Results &lt;/p&gt;</summary>
             <author><name>Ana Smith</name></author>
             <arxiv:doi>https://doi.org/10.48550/arXiv.2401.01234</arxiv:doi>
         </entry>
@@ -36,7 +41,9 @@ def test_arxiv_and_europe_pmc_share_normalized_preprint_doi():
     assert identity_keys(europe_pmc) == [("doi", "10.48550/arxiv.2401.01234")]
     assert arxiv.source_record_id == "2401.01234v2"
     assert arxiv.authors == ("Ana Smith",)
+    assert arxiv.abstract == "A & B Results"
     assert europe_pmc.authors == ("Smith A",)
+    assert europe_pmc.abstract is None
 
 
 def test_identity_keys_validate_pmid_and_strip_arxiv_versions():
@@ -56,3 +63,21 @@ def test_metadata_matching_needs_shared_evidence_and_rejects_conflicts():
     assert not likely_same_work(a, replace(b, authors=("  ---  ",)))
     assert not likely_same_work(replace(a, pmid="123"), replace(b, pmid="456"))
     assert not likely_same_work(replace(a, title="---"), replace(b, title="..."))
+
+
+def test_europe_pmc_core_request_normalizes_abstract(monkeypatch):
+    record = {"id": "123", "source": "MED", "title": "Example"}
+    response = {"resultList": {"result": [
+        {**record, "abstractText": "<p>A<sub>1</sub> &amp; B</p><p>  More&nbsp; text</p>"},
+        {**record, "abstractText": "<p> &nbsp; </p>"},
+        record,
+    ]}}
+
+    def fetch(url, *, timeout):
+        assert parse_qs(urlsplit(url).query)["resultType"] == ["core"]
+        return BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr(europe_pmc, "urlopen", fetch)
+    hits = europe_pmc.EuropePmcSource().search("example")
+
+    assert [hit.abstract for hit in hits] == ["A1 & B More text", None, None]
