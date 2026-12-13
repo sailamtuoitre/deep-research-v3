@@ -6,6 +6,8 @@ import httpx
 
 from app.shared.llm import (
     LLMProviderError,
+    LLMRateLimited,
+    LLMRequestTooLarge,
     LLMRequest,
     LLMResult,
     LLMSchemaError,
@@ -50,6 +52,14 @@ class GroqLLM:
             raise LLMTimeoutError("Groq request timed out") from None
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
+            if status == 413:
+                raise LLMRequestTooLarge("Groq rejected the request size") from None
+            if status == 429:
+                try:
+                    retry_after = float(error.response.headers["retry-after"])
+                except (KeyError, ValueError):
+                    retry_after = None
+                raise LLMRateLimited(retry_after) from None
             if status == 400:
                 try:
                     code = error.response.json()["error"]["code"]

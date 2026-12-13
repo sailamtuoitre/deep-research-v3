@@ -6,46 +6,55 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from app.module_Reading.agent import EvidenceProposal, ReadingAgent, ReadingContext, ReadingProposal, SubQuestionRef
+from app.module_Reading.agent import (
+    EvidenceProposal, Passage as AgentPassage, ReadingAgent, ReadingContext, ReadingProposal, validate_reading,
+)
 from app.module_Reading.schemas import FullTextResponse, Locator, Passage, PdfLocator
+from app.module_Reading.service import PassageIndex
 from app.shared.adapter.groq import GroqLLM
-from app.shared.llm import ProposalRejected
+from app.shared.llm import LLMProviderError, LLMRequestTooLarge, LLMResult, ProposalRejected
 
 
 EXCERPT = "The Trial included 20 participants."
 SOURCE_HASH = "a" * 64
 
 
-def make_context(locator=None):
-    source = FullTextResponse(
+def make_source(locator=None):
+    return FullTextResponse(
         candidate_id=UUID(int=1),
         source_url="https://example.org/paper",
         source_version=None,
         source_hash=SOURCE_HASH,
         passages=[Passage(locator=locator or PdfLocator(page=5), text=EXCERPT)],
     )
-    return ReadingContext.from_full_text(source, [SubQuestionRef(id="sq1", text="How many participants?")])
 
 
-@pytest.mark.parametrize(
-    ("locator", "page", "paragraph"),
-    [(PdfLocator(page=5), 5, None), (Locator(paragraph=3, section=["Results"]), None, 3)],
-)
-def test_context_keeps_source_locator_for_evidence(locator, page, paragraph):
-    context = make_context(locator)
-    request = context.evidence_request(
-        EvidenceProposal(passage_id="p1", excerpt="20  participants.", subquestion_ids=["sq1"])
+def make_context(locator=None):
+    source = make_source(locator)
+    return ReadingContext.from_passages(
+        candidate_id=str(source.candidate_id), source_hash=source.source_hash,
+        passages=PassageIndex.from_full_text(source).passages,
+        subquestions=[{"id": "sq1", "text": "How many participants?"}],
     )
 
+
+@pytest.mark.parametrize("locator", [PdfLocator(page=5), Locator(paragraph=3, section=["Results"])])
+def test_index_stores_locator_outside_agent_context(locator):
+    index = PassageIndex.from_full_text(make_source(locator))
+    context = make_context(locator)
+    assert index.locators == {"p1": locator}
+    assert context.source_hash == SOURCE_HASH
     assert context.model_dump()["passages"] == [{"id": "p1", "text": EXCERPT}]
-    assert (request.source_hash, request.page, request.paragraph) == (SOURCE_HASH, page, paragraph)
-    assert request.excerpt == "20 participants."
+    assert set(type(context.passages[0]).model_fields) == {"id", "text"}
 
 
 @pytest.mark.parametrize("excerpt", [" \t\n", "the trial included 20 participants.", "200 participants."])
-def test_evidence_request_rejects_non_verbatim_excerpt(excerpt):
+def test_agent_rejects_non_verbatim_excerpt(excerpt):
+    proposal = ReadingProposal(
+        evidences=[EvidenceProposal(passage_id="p1", excerpt=excerpt, subquestion_ids=["sq1"])],
+    )
     with pytest.raises(ProposalRejected):
-        make_context().evidence_request(EvidenceProposal(passage_id="p1", excerpt=excerpt, subquestion_ids=["sq1"]))
+        validate_reading(proposal, make_context())
 
 
 def test_context_rejects_duplicate_passage_ids():
@@ -92,3 +101,125 @@ def test_reading_retries_conflicting_output_but_propagates_proposal_rejected():
             assert len(calls) == 3
 
     asyncio.run(check())
+
+
+def test_batches_keep_original_paragraphs_and_compare_methods_and_results():
+    passages = [
+        AgentPassage(id="p1", text="82 people were randomized. " + "Methods context. " * 115),
+        AgentPassage(id="p2", text="41 people completed the trial. " + "Results context. " * 115),
+        AgentPassage(id="p3", text="Additional outcomes. " + "Outcome context. " * 115),
+    ]
+    context = make_context().model_copy(update={
+        "passages": passages,
+        "paper_title": "Trial",
+        "sections": {"p1": ("Methods",), "p2": ("Results",), "p3": ("Results",)},
+    })
+    rechecks = []
+
+    class LLM:
+        async def generate(self, request, output_type):
+            data = json.loads(request.data)
+            ids = [item["id"] for item in data["passages"]]
+            assert data["paper_title"] == "Trial"
+            assert data["subquestions"] == [{"id": "sq1", "text": "How many participants?"}]
+            for item in data["passages"]:
+                assert item["text"] == next(passage.text for passage in passages if passage.id == item["id"])
+                assert data["sections"][item["id"]] == list(context.sections[item["id"]])
+            if "Compare the original paragraphs" in request.system:
+                rechecks.append(ids)
+                ids = ["p1"]
+            evidence = [
+                EvidenceProposal(passage_id=item, excerpt=passages[int(item[1:]) - 1].text.split(".")[0],
+                                 subquestion_ids=["sq1"])
+                for item in ids if item in {"p1", "p2"}
+            ]
+            return LLMResult(ReadingProposal(evidences=evidence, missing_reason=None if evidence else "No excerpt."),
+                             "test", 1)
+
+    result = asyncio.run(ReadingAgent(LLM(), max_input_bytes=6500).propose(context))
+    assert rechecks == [["p1", "p2"]]
+    assert [item.passage_id for item in result.output.evidences] == ["p1"]
+
+
+def test_413_splits_only_the_rejected_batch_and_merges_evidence():
+    context = make_context().model_copy(update={
+        "passages": [AgentPassage(id=f"p{index}", text=EXCERPT) for index in range(1, 5)],
+    })
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        ids = [item["id"] for item in json.loads(body["messages"][1]["content"])["passages"]]
+        calls.append(ids)
+        if len(ids) == 4:
+            return httpx.Response(413, json={"error": {"code": "rate_limit_exceeded", "type": "tokens"}})
+        output = {"evidences": [{"passage_id": item, "excerpt": EXCERPT, "subquestion_ids": ["sq1"]}
+                                for item in ids]}
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(output),
+        }}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await ReadingAgent(GroqLLM(client, api_key="test", model="test")).propose(context)
+
+    result = asyncio.run(run())
+    assert calls == [["p1", "p2", "p3", "p4"], ["p1", "p2"], ["p3", "p4"]]
+    assert [item.passage_id for item in result.output.evidences] == ["p1", "p2", "p3", "p4"]
+
+
+def test_long_section_reuses_boundary_paragraph_without_duplicate_evidence():
+    passages = [AgentPassage(id=f"p{index}", text=EXCERPT + " Context." * 160) for index in range(1, 5)]
+    context = make_context().model_copy(update={
+        "passages": passages,
+        "sections": {item.id: ("Results",) for item in passages},
+    })
+    observed = []
+
+    class LLM:
+        async def generate(self, request, output_type):
+            ids = [item["id"] for item in json.loads(request.data)["passages"]]
+            observed.append(ids)
+            evidence = [EvidenceProposal(passage_id=item, excerpt=EXCERPT, subquestion_ids=["sq1"]) for item in ids]
+            return LLMResult(ReadingProposal(evidences=evidence), "test", 1)
+
+    result = asyncio.run(ReadingAgent(LLM(), max_input_bytes=5200).propose(context))
+    assert observed == [["p1", "p2"], ["p2", "p3"], ["p3", "p4"]]
+    assert [item.passage_id for item in result.output.evidences] == ["p1", "p2", "p3", "p4"]
+
+
+def test_groq_retry_after_retries_the_same_reading_batch():
+    bodies = []
+
+    def respond(request):
+        bodies.append(request.content)
+        if len(bodies) <= 2:
+            return httpx.Response(429, headers={"retry-after": "0"})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": '{"missing_reason":"No matching excerpt."}',
+        }}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await ReadingAgent(GroqLLM(client, api_key="test", model="test")).propose(make_context())
+
+    assert asyncio.run(run()).output.missing_reason == "No matching excerpt."
+    assert len(bodies) == 3
+    assert bodies[0] == bodies[1] == bodies[2]
+
+
+def test_unfinished_batch_fails_the_paper():
+    class LLM:
+        async def generate(self, request, output_type):
+            passages = json.loads(request.data)["passages"]
+            if len(passages) > 1:
+                raise LLMRequestTooLarge("Must split.")
+            if passages[0]["id"] == "p2":
+                raise LLMProviderError("Provider unavailable.")
+            return LLMResult(ReadingProposal(missing_reason="No matching excerpt in p1."), "test", 0)
+
+    context = make_context().model_copy(update={
+        "passages": [AgentPassage(id="p1", text=EXCERPT), AgentPassage(id="p2", text=EXCERPT)],
+    })
+    with pytest.raises(LLMProviderError, match="Provider unavailable"):
+        asyncio.run(ReadingAgent(LLM()).propose(context))

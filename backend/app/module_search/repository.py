@@ -35,6 +35,12 @@ def insert_attempt(
     return attempt
 
 
+def count_attempted_rounds(db: Session, *, plan_id: UUID) -> int:
+    return db.scalar(
+        select(func.count(SearchAttempt.iteration.distinct())).where(SearchAttempt.plan_id == plan_id)
+    ) or 0
+
+
 def attempt_facts(db: Session, *, plan_id: UUID, iteration: int) -> list[AttemptFacts]:
     attempt = SearchAttempt
     in_flight = and_(attempt.status == AttemptStatus.RUNNING.value, attempt.started_at >= _stale_cutoff())

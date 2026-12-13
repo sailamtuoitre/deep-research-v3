@@ -5,9 +5,12 @@ from urllib.request import urlopen
 from ..domain import FullTextError
 
 
+DOWNLOAD_TIMEOUT_SECONDS = 60
+
+
 def download(url: str, *, max_bytes: int) -> tuple[bytes, str]:
     try:
-        with urlopen(url, timeout=10) as response:
+        with urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
             content = response.read(max_bytes + 1)
             source_url = response.geturl()
     except HTTPError as error:

@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 
 from app.module_Approval.service import get_approved_plan
 from app.module_Gap_Check import service as gap_check
-from app.module_Gap_Check.domain import NextAction
+from app.module_Gap_Check.domain import GapCheckConflict, NextAction
+from app.module_Gap_Check.queries import read_latest_assessment
 from app.module_Reading import service as reading
 from app.module_runs import service as runs
 from app.module_synthesis import service as synthesis
@@ -22,10 +23,14 @@ def create_report(
         run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
         plan = get_approved_plan(db, run=run)
         scope = {"caller_id": caller_id, "run_id": run_id}
-        assessments = gap_check.list_assessments(db, **scope)
-        assessment = next((item for item in reversed(assessments) if item.plan_id == plan.id), None)
-        if assessment is None:
+        latest_assessment = read_latest_assessment(db, plan_id=plan.id)
+        if latest_assessment is None:
             raise ReportConflict("A report requires a Gap Check for the current approved plan.")
+        assessment = latest_assessment.assessment
+        try:
+            gap_check.require_current_assessment(db, run=run, plan=plan, assessment_id=assessment.id)
+        except GapCheckConflict as error:
+            raise ReportConflict(str(error)) from error
 
         limitations = [f"Gap Check: {assessment.reason}"]
         limitations.extend(f"Missing evidence: {item}" for item in assessment.missing_evidence)

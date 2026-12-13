@@ -31,18 +31,31 @@ def get_search_progress(
     plan_id: UUID | None = None, iteration: int = repository.SEARCH_ITERATION,
 ) -> SearchProgress:
     with db.begin():
-        if plan_id is None:
-            run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
-            plan = get_approved_plan(db, run=run)
-        else:
-            plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
-            plan = next((item for item in plans if item.id == plan_id), None)
-            if plan is None:
-                raise SearchConflict("Search plan does not belong to this run.")
-        return build_progress(
-            source_pairs(plan.queries, plan.sources),
-            repository.attempt_facts(db, plan_id=plan.id, iteration=iteration),
-        )
+        return read_search_progress(db, caller_id=caller_id, run_id=run_id, plan_id=plan_id, iteration=iteration)
+
+
+def read_search_progress(
+    db: Session, *, caller_id: UUID, run_id: UUID,
+    plan_id: UUID | None = None, iteration: int = repository.SEARCH_ITERATION,
+) -> SearchProgress:
+    if plan_id is None:
+        run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
+        plan = get_approved_plan(db, run=run)
+    else:
+        plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
+        plan = next((item for item in plans if item.id == plan_id), None)
+        if plan is None:
+            raise SearchConflict("Search plan does not belong to this run.")
+    return build_progress(
+        source_pairs(plan.queries, plan.sources),
+        repository.attempt_facts(db, plan_id=plan.id, iteration=iteration),
+    )
+
+
+def count_attempted_rounds(db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID) -> int:
+    if not any(plan.id == plan_id for plan in planning.list_plans(db, caller_id=caller_id, run_id=run_id)):
+        raise SearchConflict("Search plan does not belong to this run.")
+    return repository.count_attempted_rounds(db, plan_id=plan_id)
 
 
 def reap_interrupted(

@@ -19,7 +19,7 @@ from app.shared.llm import LLMResult
 from . import repository
 from .agent import CriterionRef, FixedScreeningAgent, ScreeningAgent, ScreeningContext, ScreeningProposal, validate_screening
 from .domain import (
-    CandidateNotFound, Decision, DecisionMarker, ScreeningConflict, StaleContext,
+    CandidateNotFound, Decision, DecisionMarker, IncludedCandidate, ScreeningConflict, ScreeningHandoff, StaleContext,
     StaleRunOrPlan, StaleScreeningContext, approved_criteria,
 )
 from .models import ScreeningDecision
@@ -272,3 +272,23 @@ def get_latest_decision(
     _candidate_plan_id(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
     row = repository.get_latest_decision(db, candidate_id=candidate_id)
     return DecisionResponse.model_validate(row) if row is not None else None
+
+
+def get_reading_handoff(
+    db: Session, *, caller_id: UUID, run_id: UUID, expected_plan_id: UUID, expected_plan_version: int,
+) -> ScreeningHandoff:
+    """Read current decisions in the caller transaction after it locks the run."""
+    plan = _approved_screening_plan(db, caller_id=caller_id, run_id=run_id, plan_id=expected_plan_id)
+    if plan.version != expected_plan_version:
+        raise StaleRunOrPlan("The approved plan version changed.")
+    candidate_ids = [
+        candidate.id for candidate in search.list_candidates(db, caller_id=caller_id, run_id=run_id)
+        if candidate.plan_id == plan.id
+    ]
+    decisions = repository.list_latest_decisions(db, candidate_ids)
+    return ScreeningHandoff(
+        undecided_count=len(candidate_ids) - len(decisions),
+        included=tuple(
+            IncludedCandidate(row.candidate_id, row.id) for row in decisions if row.decision == Decision.INCLUDE
+        ),
+    )

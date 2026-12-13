@@ -145,6 +145,13 @@ def get_or_create_a1(db: Session, run_id: UUID, plan_id: UUID, *, actor_id: UUID
         raise ApprovalConflict("Run must be pending A1 to create an approval request.")
 
 
+def get_or_create_a2(db: Session, run_id: UUID, *, actor_id: UUID) -> GateView:
+    from . import evidence
+
+    request, _ = evidence.create_request(db, caller_id=actor_id, run_id=run_id)
+    return GateView(GateOutcome(request.status), request.id, request.snapshot_id, request.snapshot.plan_id)
+
+
 def list_requests(
     db: Session, *, caller_id: UUID, run_id: UUID, gate: str = "A1",
 ) -> list[ApprovalResponse]:

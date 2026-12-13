@@ -2,9 +2,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from app.module_Gap_Check import repository as gap_repository
-from app.module_Gap_Check.domain import NextAction
-from app.module_Gap_Check.schemas import AssessmentResponse
+from app.module_Gap_Check.queries import read_latest_assessment
+from app.module_Gap_Check.domain import GapCheckConflict, NextAction
 from app.module_Reading import service as reading
 from app.module_runs import service as runs
 from app.module_runs.domain import Run, RunStatus
@@ -17,15 +16,20 @@ from .schemas import ApprovalResponse
 
 
 def _current_evidence(db: Session, run: Run):
+    from app.module_Gap_Check.service import require_current_assessment
     from .service import get_approved_plan
 
     if run.status != RunStatus.SEARCHING:
         raise ApprovalConflict("A2 requires a run that has started Search.")
     plan = get_approved_plan(db, run=run)
-    row = gap_repository.find_latest_assessment(db, plan_id=plan.id)
-    if row is None or row.next_action != NextAction.PROCEED or not row.evidence_ids:
+    latest = read_latest_assessment(db, plan_id=plan.id)
+    if latest is None or latest.assessment.next_action != NextAction.PROCEED or not latest.assessment.evidence_ids:
         raise ApprovalConflict("The latest Gap Check must proceed with evidence.")
-    assessment = AssessmentResponse.model_validate(row)
+    assessment = latest.assessment
+    try:
+        require_current_assessment(db, run=run, plan=plan, assessment_id=assessment.id)
+    except GapCheckConflict as error:
+        raise ApprovalConflict(str(error)) from error
     evidence = {
         item.id: item
         for item in reading.list_evidence(db, caller_id=run.owner_id, run_id=run.id)

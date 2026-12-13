@@ -31,3 +31,13 @@ def find_latest_assessment(db: Session, *, plan_id: UUID) -> GapAssessment | Non
         select(GapAssessment).where(GapAssessment.plan_id == plan_id)
         .order_by(GapAssessment.iteration.desc()).limit(1)
     )
+
+
+def find_by_fingerprint(
+    db: Session, *, plan_id: UUID, search_iteration: int, fingerprint: str,
+) -> GapAssessment | None:
+    return db.scalar(select(GapAssessment).where(
+        GapAssessment.plan_id == plan_id,
+        GapAssessment.search_iteration == search_iteration,
+        GapAssessment.input_fingerprint == fingerprint,
+    ))

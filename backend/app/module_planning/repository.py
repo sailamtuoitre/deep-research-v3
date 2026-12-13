@@ -1,10 +1,9 @@
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .domain import INITIAL_PLAN_VERSION, Plan
+from .domain import INITIAL_PLAN_VERSION, Plan, PlanCriterion, PlanQuery, PlanSubquestion
 from .models import ResearchPlan
 
 
@@ -25,9 +24,9 @@ def insert_initial_plan(
     db: Session,
     *,
     run_id: UUID,
-    subquestions: list[str],
-    criteria: dict[str, Any],
-    queries: list[str],
+    subquestions: list[PlanSubquestion],
+    criteria: list[PlanCriterion],
+    queries: list[PlanQuery],
     sources: list[str],
 ) -> Plan:
     row = ResearchPlan(
@@ -49,6 +48,11 @@ def find_initial_plan(db: Session, *, run_id: UUID) -> Plan | None:
         ResearchPlan.version == INITIAL_PLAN_VERSION,
     )
     row = db.scalars(stmt).one_or_none()
+    return _to_plan(row) if row is not None else None
+
+
+def find_plan(db: Session, *, plan_id: UUID) -> Plan | None:
+    row = db.get(ResearchPlan, plan_id)
     return _to_plan(row) if row is not None else None
 
 

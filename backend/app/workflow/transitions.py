@@ -26,3 +26,11 @@ def after_search(state: WorkflowState) -> Literal["screening", "stop"]:
 
 def after_screening(state: WorkflowState) -> Literal["reading", "stop"]:
     return "reading" if state.get("screening_status") == "completed" else "stop"
+
+
+def after_reading(state: WorkflowState) -> Literal["gap_check", "stop"]:
+    return "gap_check" if state.get("reading_status") in ("completed", "empty") else "stop"
+
+
+def after_gap_check(state: WorkflowState) -> Literal["done", "stop"]:
+    return "done" if state.get("gap_status") == "completed" else "stop"

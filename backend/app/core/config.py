@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     env: Literal["dev", "prod"] = "dev"
     log_json: bool = False
     screening_agent: Literal["fixed", "llm"] = "fixed"
+    gap_max_search_rounds: int = Field(default=1, ge=1)
     screening_max_candidates: int = Field(default=100, ge=1, le=10000)
     screening_max_attempts: int = Field(default=2, ge=1, le=5)
     max_abstract_chars: int = Field(default=3000, ge=200, le=20000)

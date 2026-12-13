@@ -15,7 +15,7 @@ Giữ FastAPI, PostgreSQL, Alembic và các service nghiệp vụ trong Modular 
 | Module | Điểm nối trong checkout | Phần cần bổ sung khi tự động hóa |
 |---|---|---|
 | Runs | [Service](../backend/app/module_runs/service.py) quản lý run, khóa và ghi event ở các chuyển tiếp A1/Search. [Domain](../backend/app/module_runs/domain.py) hiện đi đến `searching`, có `plan_revision_requested` và `cancelled`. | Use case hủy run đang chạy, audit kết thúc nếu cần hiển thị trên Runs, phân biệt trạng thái workflow với `RunStatus` hiện tại. |
-| Planning | [`create_initial_plan`](../backend/app/module_planning/service.py) tạo plan v1 từ template, mặc định `europe_pmc` và `arxiv`. | Nhận đề xuất có kiểu dữ liệu, validate và ghi v1. Bổ sung use case tạo version mới và quay lại A1. |
+| Planning | [`create_initial_plan`](../backend/app/module_planning/service.py) tạo plan v1 qua PlanningAgent hoặc trả lại plan đã có. | Bổ sung use case tạo version mới và quay lại A1. |
 | A1 và A2 | [Approval service](../backend/app/module_Approval/service.py) xử lý A1 và quyết định của cả hai gate. [A2](../backend/app/module_Approval/evidence.py) dựng snapshot từ Gap mới nhất có `proceed`, evidence đã chọn và quyết định `include` hiện hành. | Resume theo quyết định đã lưu và snapshot còn hiệu lực. Xử lý nhánh A2 yêu cầu bổ sung hoặc từ chối ở workflow. |
 | Search | [`execute_search`](../backend/app/module_search/service.py) đọc plan đã duyệt, chạy từng cặp nguồn/query, lưu attempt và provenance. Kiểm lại version sau I/O. | Chạy lại có mục tiêu theo vòng và nhận dạng từng attempt để phục hồi. API hiện tại chạy toàn bộ query đã duyệt mỗi lần gọi. |
 | Screening | [`get_criteria` và `record_decision`](../backend/app/module_screening/service.py) xử lý tiêu chí và lịch sử quyết định. | Ghi nguồn quyết định tự động và chốt candidate/criteria khi agent đọc dữ liệu, để tránh ghi chồng quyết định mới của người dùng. |
@@ -23,7 +23,25 @@ Giữ FastAPI, PostgreSQL, Alembic và các service nghiệp vụ trong Modular 
 | Gap Check | [`record_assessment`](../backend/app/module_Gap_Check/service.py) xác thực plan và ID evidence, sau đó lưu assessment theo iteration. | Tính coverage, ngân sách và `next_action` ở backend. Kiểm tra latest screening trước khi tính evidence khả dụng. |
 | Synthesis và Report | [Synthesis](../backend/app/module_synthesis/service.py) cần snapshot A2 hiện hành. [Report](../backend/app/module_report/service.py) tạo draft theo Gap hoặc reviewed theo finding set hiện hành, kèm references và limitations. | Nối bằng `evidence_snapshot_id` và `finding_id`. Đợt đầu giữ yêu cầu trích nguyên văn của [`verify_claim`](../backend/app/module_synthesis/domain.py). |
 
-Router tổng [API v1](../backend/app/api/v1/router.py) đã đăng ký các module này. Checkout chưa có `app/workflow/` và [`pyproject.toml`](../backend/pyproject.toml) chưa khai báo LangGraph. Revision cuối trong chuỗi migration đọc được là [`b1c4de73aa96`](../backend/app/alembic/versions/b1c4de73aa96_add_research_reports.py). Bộ [test tích hợp hiện có](../backend/tests/integration/test_runs_api.py) dùng FastAPI TestClient và PostgreSQL, có nhánh A1/Search, evidence, A2/Synthesis và hai loại report để làm mốc tương thích.
+Router tổng [API v1](../backend/app/api/v1/router.py) đã đăng ký các module này. Checkout đã có WorkflowState. Xem phần dưới để biết các hàm agent hiện hành và phần điều phối cần bổ sung. Revision cuối trong chuỗi migration đọc được là [`b1c4de73aa96`](../backend/app/alembic/versions/b1c4de73aa96_add_research_reports.py). Bộ [test tích hợp hiện có](../backend/tests/integration/test_runs_api.py) dùng FastAPI TestClient và PostgreSQL, có nhánh A1/Search, evidence, A2/Synthesis và hai loại report để làm mốc tương thích.
+
+### Cách nối từng bước bằng hàm hiện có
+
+CLI nhận `run_id` của run đã tạo. Mỗi node gọi trực tiếp service Python với `caller_id` và `run_id`, rồi chuyển ID của kết quả đã lưu sang node sau. Khi resume, workflow đọc lại plan, quyết định duyệt và kết quả đã lưu trong PostgreSQL.
+
+| Chặng | Hàm gọi và dữ liệu bàn giao |
+|---|---|
+| Planning → A1 | Gọi `planning.create_initial_plan(db, caller_id=..., run_id=..., agent=...)` để tạo plan v1 hoặc lấy plan đã có. Hàm cần PlanningAgent khi chưa có plan. Gọi `approval.create_request(db, caller_id=..., run_id=...)` để mở A1, rồi trả `approval_id` và `snapshot_id` cho người duyệt. |
+| A1 → Search | API quyết định gọi `approval.submit_decision(...)`. Khi resume, lấy dữ liệu bằng `approval.list_requests(...)` và kiểm tra A1 hiện hành. Gọi `search.execute_search(db, caller_id=..., run_id=..., sources=...)`. Search tự gọi `get_approved_plan(...)` để lấy plan đã duyệt và trả danh sách attempt. |
+| Search → Screening | Gọi `search.list_candidates(...)`, giữ candidate của plan đang chạy rồi truyền từng `candidate_id` vào `await screening.screen_candidate(session_factory, agent=..., caller_id=..., run_id=..., candidate_id=...)`. Service dựng context, gọi agent và lưu quyết định. Chỉ chuyển candidate có quyết định hiện hành là `include` sang Reading. |
+| Screening → Reading | Gọi `await reading.record_agent_evidence(db, caller_id=..., run_id=..., candidate_id=..., provider=..., agent=...)`. Service tải full text, tạo passage index, gọi agent và xác minh đề xuất trước khi lưu. Bàn giao các ID evidence đã lưu cho Gap Check. |
+| Reading → Gap Check | Đọc evidence bằng `reading.list_evidence(...)` khi cần dựng lại trạng thái. Node Gap tính coverage và chọn `next_action` theo policy cần bổ sung, rồi gọi `gap_check.record_assessment(..., request=AssessmentCreate(...))` để lưu assessment của plan và iteration. |
+| Gap Check → A2 hoặc draft | Với `proceed`, gọi lại `approval.create_request(...)` khi run đã ở `searching`. Service dựng snapshot A2 từ assessment và evidence đủ điều kiện. Dừng và trả ID để reviewer duyệt. Với nhánh draft, gọi `report.create_report(..., request=ReportCreate(...))` để tạo bản nháp dựa trên Gap hiện hành. |
+| A2 → Synthesis → Report | Sau khi resume, truyền `evidence_snapshot_id` đã duyệt vào `synthesis.create_findings(..., request=FindingsCreate(...))`. Service kiểm tra snapshot còn hiệu lực. Lấy ID finding trả về để gọi `report.create_report(..., request=ReportCreate(...))` cho report reviewed. |
+
+Các tên module trong bảng là alias để đọc luồng. Node import các hàm từ `service.py` tương ứng. Ví dụ candidate X được Search lưu và Screening đánh dấu `include`. Reading nhận ID của X và lưu evidence E. Gap đưa E vào assessment có `proceed`, A2 chốt E vào snapshot S, rồi Synthesis dùng ID của S để tạo finding cho Report.
+
+Checkout hiện có `WorkflowState` trong `app/workflow/state.py`. Phần cần viết là các wrapper trong `nodes.py` và phần lắp graph trong `graph.py`. Thiết kế LangGraph dự kiến dùng `add_node()` để đăng ký wrapper, `add_edge()` cho các chặng cố định và `add_conditional_edges()` ở các điểm duyệt và Gap Check. Nhánh chờ kết thúc lượt CLI hiện tại. Lần resume chọn node tiếp theo dựa trên các bản ghi hiện hành trong DB.
 
 ## 3. Trách nhiệm agent và hợp đồng bàn giao
 

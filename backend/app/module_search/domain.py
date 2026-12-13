@@ -196,6 +196,8 @@ class SearchProgress:
     exhausted: frozenset[SearchPair]
     in_flight: frozenset[SearchPair] = frozenset()
 
+    exhausted_errors: tuple[tuple[SearchPair, str | None], ...] = ()
+
     @property
     def pending(self) -> frozenset[SearchPair]:
         return self.expected - self.succeeded - self.exhausted - self.in_flight
@@ -246,7 +248,10 @@ def build_progress(
         if pair not in succeeded
         and (count >= MAX_ATTEMPTS_PER_PAIR or last_error[pair] in PERMANENT_ERROR_CODES)
     )
-    return SearchProgress(expected, frozenset(succeeded), exhausted, frozenset(in_flight))
+    return SearchProgress(
+        expected, frozenset(succeeded), exhausted, frozenset(in_flight),
+        tuple((pair, last_error[pair]) for pair in sorted(exhausted)),
+    )
 
 
 def classify_search_progress(

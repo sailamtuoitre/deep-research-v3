@@ -26,6 +26,18 @@ class LLMProviderError(LLMError):
     code = "llm_provider_error"
 
 
+class LLMRequestTooLarge(LLMProviderError):
+    code = "llm_request_too_large"
+
+
+class LLMRateLimited(LLMProviderError):
+    code = "llm_rate_limited"
+
+    def __init__(self, retry_after: float | None):
+        super().__init__("LLM provider rate limit reached.")
+        self.retry_after = retry_after
+
+
 class LLMSchemaError(LLMError):
     """Output của model không đọc được hoặc không hợp lệ theo schema yêu cầu."""
 

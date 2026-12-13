@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from enum import Enum
 from uuid import UUID
 
+from app.module_planning.domain import PlanCriterion
+
 
 class Decision(str, Enum):
     INCLUDE = "include"
@@ -35,8 +37,16 @@ class CandidateNotFound(LookupError):
     pass
 
 
-def approved_criteria(criteria: dict) -> dict[str, str]:
-    """Identify each text criterion by its position in the immutable A1 snapshot."""
+def approved_criteria(criteria: list[PlanCriterion] | dict) -> dict[str, str]:
+    """Read criterion IDs from the approved plan and support older A1 snapshots."""
+    if isinstance(criteria, list):
+        result = {entry["id"]: entry["text"] for entry in criteria}
+        if not result or len(result) != len(criteria) or any(
+            not key.strip() or not text.strip() for key, text in result.items()
+        ):
+            raise ScreeningConflict("Invalid approved screening criteria.")
+        return result
+
     result = {}
     for group in ("inclusion", "exclusion"):
         entries = criteria.get(group, [])
@@ -49,3 +59,15 @@ def approved_criteria(criteria: dict) -> dict[str, str]:
     if not result:
         raise ScreeningConflict("The approved plan must contain screening criteria.")
     return result
+
+
+@dataclass(frozen=True)
+class IncludedCandidate:
+    candidate_id: UUID
+    screening_decision_id: UUID
+
+
+@dataclass(frozen=True)
+class ScreeningHandoff:
+    undecided_count: int
+    included: tuple[IncludedCandidate, ...]

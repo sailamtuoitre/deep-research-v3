@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.module_search.models import RunCandidate
 
@@ -58,3 +58,17 @@ def list_undecided(db: Session, *, plan_id: UUID) -> list[UUID]:
 
 def count_undecided(db: Session, *, plan_id: UUID) -> int:
     return db.scalar(select(func.count()).select_from(_undecided_candidates(plan_id).subquery())) or 0
+
+
+def list_latest_decisions(db: Session, candidate_ids: list[UUID]) -> list[ScreeningDecision]:
+    ranked = select(
+        ScreeningDecision,
+        func.row_number().over(
+            partition_by=ScreeningDecision.candidate_id,
+            order_by=ScreeningDecision.version.desc(),
+        ).label("decision_rank"),
+    ).where(ScreeningDecision.candidate_id.in_(candidate_ids)).subquery()
+    latest = aliased(ScreeningDecision, ranked)
+    return list(db.scalars(
+        select(latest).where(ranked.c.decision_rank == 1).order_by(latest.candidate_id)
+    ))

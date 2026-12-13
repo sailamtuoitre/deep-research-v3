@@ -3,14 +3,21 @@ from logging import getLogger
 from typing import Literal, TypeVar
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings
+from app.module_Gap_Check import service as gap_service
+from app.module_Gap_Check.domain import GapCheckConflict, GapPolicy
+from app.module_Reading import service as reading_service
+from app.module_Reading.agent import ReadingAgent
+from app.module_Reading.domain import FullTextError, ReadingBlocked, ReadingConflict
+from app.module_Reading.ports import FullTextProvider
 from app.module_screening import service as screening_service
 from app.module_screening.agent import FixedScreeningAgent, ScreeningAgent, ScreeningProposal
-from app.module_screening.domain import ScreeningConflict, StaleScreeningContext
-from app.shared.llm import LLMProviderError, LLMSchemaError, LLMTimeoutError, ProposalRejected
+from app.module_screening.domain import CandidateNotFound, ScreeningConflict, StaleScreeningContext
+from app.shared.llm import LLMError, LLMProviderError, LLMSchemaError, LLMTimeoutError, ProposalRejected
 from app.module_Approval import service as approval
 from app.module_Approval.domain import ApprovalConflict, GateOutcome, GateView
 from app.module_planning.agent import PlanningAgent
@@ -25,7 +32,7 @@ from app.module_search.domain import MAX_ATTEMPTS_PER_PAIR, SearchConflict, Sear
 from app.module_search.ports import SearchSourcePort
 
 from .nodes import GateInfo, PlanRef
-from .state import RunStage, WorkflowState
+from .state import GapOutcome, ReadingOutcome, RunStage, WorkflowState
 
 
 logger = getLogger(__name__)
@@ -55,8 +62,12 @@ class ServiceSteps:
         search_sources: dict[str, SearchSourcePort] | None = None,
         settings: Settings | None = None,
         screening_agent: ScreeningAgent | FixedScreeningAgent | None = None,
+        reading_provider: FullTextProvider | None = None,
+        reading_agent: ReadingAgent | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._reading_provider = reading_provider
+        self._reading_agent = reading_agent
         self._settings = settings if settings is not None else get_settings()
         if self._settings.screening_agent == "llm" and not isinstance(screening_agent, ScreeningAgent):
             raise ValueError("SCREENING_AGENT=llm requires an injected ScreeningAgent.")
@@ -242,6 +253,81 @@ class ServiceSteps:
         except (ApprovalConflict, ScreeningConflict, screening_service.CandidateNotFound):
             return "blocked"
         return "failed" if remaining else "completed"
+
+
+    async def read_all(
+        self, run_id: UUID, plan: PlanRef, iteration: int, *, actor_id: UUID,
+    ) -> ReadingOutcome:
+        scope = dict(
+            caller_id=actor_id, run_id=run_id, expected_plan_id=plan.id, expected_plan_version=plan.version,
+        )
+        candidate_id = None
+        try:
+            progress = await run_in_threadpool(
+                reading_service.get_reading_progress, self._session_factory, **scope, iteration=iteration,
+            )
+            if progress.undecided_count:
+                return ReadingOutcome("blocked", error_code="reading_screening_incomplete")
+            if progress.pending:
+                if self._reading_provider is None:
+                    return ReadingOutcome("blocked", error_code="reading_provider_unavailable")
+                if self._reading_agent is None:
+                    return ReadingOutcome("blocked", error_code="reading_llm_unavailable")
+                for item in progress.pending:
+                    candidate_id = item.candidate_id
+                    await reading_service.read_candidate_for_workflow(
+                        self._session_factory, **scope, candidate_id=candidate_id,
+                        expected_screening_decision_id=item.screening_decision_id,
+                        provider=self._reading_provider, agent=self._reading_agent,
+                    )
+
+            candidate_id = None
+            progress = await run_in_threadpool(
+                reading_service.get_reading_progress, self._session_factory, **scope, iteration=iteration,
+            )
+            if progress.undecided_count or progress.pending:
+                return ReadingOutcome("blocked", error_code="reading_inputs_changed")
+        except ReadingBlocked as error:
+            return ReadingOutcome("blocked", error_code=error.code)
+        except (ApprovalConflict, SearchConflict, ScreeningConflict, ReadingConflict, CandidateNotFound, runs.RunNotFound):
+            return ReadingOutcome("blocked", error_code="reading_conflict", error_candidate_id=candidate_id)
+        except (FullTextError, LLMError) as error:
+            return ReadingOutcome("failed", error_code=error.code, error_candidate_id=candidate_id)
+        except ProposalRejected:
+            return ReadingOutcome("failed", error_code="reading_proposal_rejected", error_candidate_id=candidate_id)
+        except SQLAlchemyError:
+            logger.exception("Reading database operation failed for run_id=%s", run_id)
+            return ReadingOutcome("failed", error_code="reading_storage_error", error_candidate_id=candidate_id)
+
+        return ReadingOutcome(
+            "completed" if progress.results else "empty",
+            result_ids=tuple(item.id for item in progress.results),
+            evidence_ids=tuple(evidence_id for item in progress.results for evidence_id in item.evidence_ids),
+            missing_candidate_ids=tuple(item.candidate_id for item in progress.results if item.status == "missing"),
+        )
+
+
+    async def assess_gaps(
+        self, run_id: UUID, plan: PlanRef, iteration: int, *,
+        actor_id: UUID, reading_result_ids: tuple[UUID, ...],
+    ) -> GapOutcome:
+        try:
+            result = await run_in_threadpool(
+                self._in_session, gap_service.assess_reading_results,
+                caller_id=actor_id, run_id=run_id, expected_plan_id=plan.id,
+                expected_plan_version=plan.version, search_iteration=iteration,
+                expected_reading_result_ids=reading_result_ids,
+                policy=GapPolicy(max_search_rounds=self._settings.gap_max_search_rounds),
+            )
+        except GapCheckConflict as error:
+            logger.info("Gap Check blocked for run_id=%s: %s", run_id, error)
+            return GapOutcome("blocked", error_code=str(error).split(":")[0])
+        except (ApprovalConflict, SearchConflict, runs.RunNotFound):
+            return GapOutcome("blocked", error_code="gap_conflict")
+        except SQLAlchemyError:
+            logger.exception("Gap Check database operation failed for run_id=%s", run_id)
+            return GapOutcome("failed", error_code="gap_storage_error")
+        return GapOutcome("completed", assessment=result)
 
 
 DatabaseSteps = ServiceSteps

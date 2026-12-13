@@ -8,6 +8,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
+from .domain import PlanCriterion, PlanQuery, PlanSubquestion
+
 
 class ResearchPlan(Base):
     __tablename__ = "research_plans"
@@ -19,8 +21,8 @@ class ResearchPlan(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     run_id: Mapped[UUID] = mapped_column(ForeignKey("research_runs.id"))
     version: Mapped[int]
-    subquestions: Mapped[list[str]] = mapped_column(JSONB)
-    criteria: Mapped[dict[str, Any]] = mapped_column(JSONB)
-    queries: Mapped[list[str]] = mapped_column(JSONB)
+    subquestions: Mapped[list[PlanSubquestion] | list[str]] = mapped_column(JSONB)
+    criteria: Mapped[list[PlanCriterion] | dict[str, Any]] = mapped_column(JSONB)
+    queries: Mapped[list[PlanQuery] | list[str]] = mapped_column(JSONB)
     sources: Mapped[list[str]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

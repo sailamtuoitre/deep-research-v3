@@ -65,3 +65,8 @@ class EvidenceResponse(BaseModel):
     excerpt: str
     verification_status: Literal["source_verified"]
     created_at: datetime
+
+
+class AgentEvidenceResponse(BaseModel):
+    evidences: list[EvidenceResponse]
+    missing_reason: str | None = None
