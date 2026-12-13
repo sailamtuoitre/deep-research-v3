@@ -27,5 +27,6 @@ class WorkflowState(TypedDict):
     approval_id: NotRequired[UUID | None]
     snapshot_id: NotRequired[UUID | None]
     approval_outcome: NotRequired[GateOutcome]
+    screening_status: NotRequired[str]
     search_status: NotRequired[str]
     stop_reason: NotRequired[str]

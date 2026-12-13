@@ -19,6 +19,7 @@ class FakeSteps:
         self.status = status
         self.entry = entry
         self.calls = []
+        self.screening_status = "completed"
 
     async def load_state(self, run_id, *, actor_id):
         return {
@@ -40,11 +41,16 @@ class FakeSteps:
         self.calls.append("search")
         return self.status
 
+    async def screen_all(self, run_id, plan, iteration, *, actor_id):
+        assert plan == self.plan_ref and iteration == 1
+        self.calls.append("screening")
+        return self.screening_status
+
 
 @pytest.mark.parametrize(("gate", "status", "calls", "reason"), [
-    (GateOutcome.APPROVED, "completed", ["planning", "a1", "search"], None),
+    (GateOutcome.APPROVED, "completed", ["planning", "a1", "search", "screening"], None),
     (GateOutcome.PENDING, "completed", ["planning", "a1"], None),
-    (GateOutcome.APPROVED, "partial", ["planning", "a1", "search"], None),
+    (GateOutcome.APPROVED, "partial", ["planning", "a1", "search", "screening"], None),
     (GateOutcome.APPROVED, "failed", ["planning", "a1", "search"], "search_failed"),
     (GateOutcome.APPROVED, "blocked", ["planning", "a1", "search"], "search_blocked"),
     (GateOutcome.APPROVED, "busy", ["planning", "a1", "search"], "search_busy"),
@@ -56,7 +62,7 @@ def test_workflow_routes_search_results(gate, status, calls, reason):
     assert steps.calls == calls
     assert result.get("stop_reason") == reason
     if "search" in calls:
-        assert result["stage"] == RunStage.SEARCH
+        assert result["stage"] == (RunStage.SCREENING if "screening" in calls else RunStage.SEARCH)
         assert result["search_status"] == status
     else:
         assert "search_status" not in result
@@ -65,7 +71,7 @@ def test_workflow_routes_search_results(gate, status, calls, reason):
 def test_workflow_resumes_directly_at_search():
     steps = FakeSteps(entry="search")
     result = asyncio.run(run_workflow(uuid4(), actor_id=uuid4(), steps=steps))
-    assert steps.calls == ["search"]
+    assert steps.calls == ["search", "screening"]
     assert result["search_status"] == "completed"
 
 
@@ -78,3 +84,13 @@ def test_search_resume_resolves_entry(status, entry):
     assert derive_entry(
         RunStatus.SEARCHING, has_plan=True, a1_outcome=GateOutcome.APPROVED, search_status=status,
     ) == entry
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "blocked", "over_budget"])
+def test_workflow_routes_screening_results(status):
+    steps = FakeSteps(entry="screening")
+    steps.screening_status = status
+    result = asyncio.run(run_workflow(uuid4(), actor_id=uuid4(), steps=steps))
+    assert steps.calls == ["screening"]
+    assert result["screening_status"] == status
+    assert result.get("stop_reason") == (None if status == "completed" else f"screening_{status}")

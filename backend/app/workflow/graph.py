@@ -4,7 +4,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .nodes import Steps, build_nodes
 from .state import WorkflowState
-from .transitions import after_a1, after_search, route_entry
+from .transitions import after_a1, after_screening, after_search, route_entry
 
 
 ENTRY_NODES = {
@@ -12,7 +12,8 @@ ENTRY_NODES = {
     "a1_gate": "a1_gate",
     "search": "search",
     "stop": "stop",
-    "screening": END,  # TODO: connect Screening when its node is implemented.
+    "screening": "screening",
+    "reading": END,  # TODO: connect Reading when its node is implemented.
 }
 
 
@@ -32,6 +33,9 @@ def build_graph(steps: Steps, *, actor_id: UUID):
     graph.add_conditional_edges(
         "search", after_search,
         {"screening": ENTRY_NODES["screening"], "stop": "stop"},
+    )
+    graph.add_conditional_edges(
+        "screening", after_screening, {"reading": ENTRY_NODES["reading"], "stop": "stop"},
     )
     graph.add_edge("stop", END)
     return graph.compile()
