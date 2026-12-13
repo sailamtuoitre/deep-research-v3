@@ -186,7 +186,7 @@ def record_agent_decision(
             validate_screening(proposal, current.context)
             if source == "rule":
                 if (
-                    current.context.abstract or proposal.decision != "uncertain"
+                    (current.context.abstract or "").strip() or proposal.decision != "uncertain"
                     or proposal.criterion_ids or proposal.reason != "abstract_missing"
                     or prompt_version is not None or model is not None
                 ):
@@ -213,8 +213,8 @@ def record_agent_decision(
 
     if latency_ms is not None:
         logger.info(
-            "Screening decision recorded run_id=%s candidate_id=%s latency_ms=%d",
-            run_id, candidate_id, latency_ms,
+            "Screening decision recorded run_id=%s candidate_id=%s prompt_version=%s model=%s latency_ms=%d",
+            run_id, candidate_id, prompt_version, model, latency_ms,
         )
     return response
 

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from logging import getLogger
 from typing import Literal, TypeVar
 from uuid import UUID
 
@@ -27,6 +28,7 @@ from .nodes import GateInfo, PlanRef
 from .state import RunStage, WorkflowState
 
 
+logger = getLogger(__name__)
 T = TypeVar("T")
 
 
@@ -190,7 +192,7 @@ class ServiceSteps:
     async def _screen_one(self, *, run_id: UUID, caller_id: UUID, candidate_id: UUID) -> None:
         kwargs = dict(run_id=run_id, caller_id=caller_id, candidate_id=candidate_id)
         context, marker = await self._build_screening_context(**kwargs)
-        if not context.abstract:
+        if not (context.abstract or "").strip():
             await run_in_threadpool(
                 self._in_session, screening_service.record_agent_decision, **kwargs, marker=marker,
                 proposal=ScreeningProposal(decision="uncertain", reason="abstract_missing"), source="rule",
@@ -200,34 +202,42 @@ class ServiceSteps:
         for _ in range(self._settings.screening_max_attempts):
             try:
                 result = await self._screening_agent.propose(context.model_copy(deep=True))
-                await run_in_threadpool(
-                    self._in_session, screening_service.record_agent_decision, **kwargs, marker=marker,
-                    proposal=result.output, prompt_version=self._screening_agent.prompt_version,
-                    model=result.model, latency_ms=result.latency_ms,
-                )
-                return
+                break
             except ProposalRejected:
                 continue
-            except (LLMTimeoutError, LLMSchemaError):
+            except (LLMTimeoutError, LLMSchemaError) as error:
+                logger.info("Screening skipped candidate_id=%s error=%s", candidate_id, error.code)
                 return
+        else:
+            logger.info("Screening skipped candidate_id=%s error=proposal_rejected", candidate_id)
+            return
+
+        await run_in_threadpool(
+            self._in_session, screening_service.record_agent_decision, **kwargs, marker=marker,
+            proposal=result.output, prompt_version=self._screening_agent.prompt_version,
+            model=result.model, latency_ms=result.latency_ms,
+        )
 
     async def screen_all(
         self, run_id: UUID, plan: PlanRef, iteration: int = 1, *, actor_id: UUID,
     ) -> str:
         kwargs = dict(run_id=run_id, caller_id=actor_id, plan_id=plan.id)
         try:
-            candidates = await run_in_threadpool(self._in_session, screening_service.list_undecided, **kwargs)
+            if not await run_in_threadpool(self._in_session, screening_service.count_undecided, **kwargs):
+                return "completed"
             total = await run_in_threadpool(self._in_session, screening_service.count_plan_candidates, **kwargs)
             if total > self._settings.screening_max_candidates:
                 return "over_budget"
 
+            candidates = await run_in_threadpool(self._in_session, screening_service.list_undecided, **kwargs)
             for candidate_id in candidates:
                 try:
                     await self._screen_one(run_id=run_id, caller_id=actor_id, candidate_id=candidate_id)
                 except StaleScreeningContext:
-                    continue
-                except LLMProviderError:
-                    break
+                    logger.info("Screening context changed candidate_id=%s", candidate_id)
+                except LLMProviderError as error:
+                    logger.info("Screening stopped error=%s", error.code)
+                    return "failed"
             remaining = await run_in_threadpool(self._in_session, screening_service.count_undecided, **kwargs)
         except (ApprovalConflict, ScreeningConflict, screening_service.CandidateNotFound):
             return "blocked"

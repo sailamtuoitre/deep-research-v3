@@ -200,6 +200,133 @@ class RunsApiTest(TestCase):
         self.assertEqual(len(attempts), 2)
         self.assertTrue(all(item["plan_id"] == str(waiting["plan_id"]) for item in attempts))
 
+    def test_screen_all_postgres_budget_provider_and_manual_matrix(self):
+        from unittest.mock import patch
+
+        from app.module_screening import service
+        from app.module_screening.agent import ScreeningAgent
+        from app.module_screening.models import ScreeningDecision
+        from app.module_search.domain import SearchHit
+        from app.shared.llm import LLMProviderError, LLMTimeoutError
+        from app.workflow.nodes import PlanRef
+        from app.workflow.steps import ServiceSteps
+
+        def session():
+            return Session(self.connection, join_transaction_mode="create_savepoint")
+
+        for scenario in ("budget", "rejected", "timeout", "provider", "manual", "cancelled", "rule"):
+            with self.subTest(scenario=scenario):
+                run, _, approval = self._create_pending_approval()
+                run_id = UUID(run["id"])
+                plan_id = UUID(approval["snapshot"]["plan_id"])
+                base = f"/api/v1/runs/{run_id}"
+                hits = [
+                    SearchHit(None, f"Fixture {i}", (), doi=f"10.1234/{uuid4()}",
+                              abstract=None if scenario == "rule" else f"Text {i}")
+                    for i in range(1 if scenario == "rule" else 3)
+                ]
+                with patch("app.module_search.router.EuropePmcSource") as pmc, patch(
+                    "app.module_search.router.ArxivSource",
+                ) as arxiv:
+                    pmc.return_value.search.return_value = hits
+                    arxiv.return_value.search.return_value = []
+                    response = self.client.post(
+                        f"/api/v1/approvals/{approval['id']}/decision",
+                        json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    response = self.client.post(f"{base}/search")
+                    self.assertEqual(response.status_code, 201, response.text)
+
+                with session() as db:
+                    ordered = service.list_undecided(db, run_id=run_id, caller_id=self.caller_id, plan_id=plan_id)
+                rows = {UUID(row["id"]): row for row in self.client.get(f"{base}/search/candidates").json()}
+                criteria = self.client.get(f"{base}/screening/criteria").json()["criteria"]
+                criterion = next(iter(criteria))
+                calls = []
+                target = rows[ordered[0 if scenario == "manual" else len(ordered) // 2]]["paper"]["title"]
+
+                def manual(candidate_id):
+                    response = self.client.post(
+                        f"{base}/screening/candidates/{candidate_id}/decisions",
+                        json={"decision": "exclude", "criterion_ids": [criterion], "reason": "Human review"},
+                    )
+                    self.assertEqual(response.status_code, 201, response.text)
+
+                class FakeLLM:
+                    async def generate(fake, request, output_type):
+                        title = json.loads(request.data)["title"]
+                        calls.append(title)
+                        if title == target:
+                            if scenario == "timeout":
+                                raise LLMTimeoutError("timeout")
+                            if scenario == "provider":
+                                raise LLMProviderError("provider unavailable")
+                            if scenario == "manual":
+                                manual(ordered[0])
+                            if scenario == "cancelled":
+                                with session() as db, db.begin():
+                                    db.get_one(ResearchRun, run_id).status = "cancelled"
+                        return LLMResult(output_type.model_validate({
+                            "decision": "include", "reason": "Fixture",
+                            "criterion_ids": ["invalid"] if scenario == "rejected" and title == target else [criterion],
+                        }), "test-model", 1)
+
+                def screen(cap=100, mode="llm"):
+                    settings = get_settings().model_copy(update={
+                        "screening_agent": mode, "screening_max_candidates": cap,
+                        "screening_max_attempts": 2,
+                    })
+                    steps = ServiceSteps(session, settings=settings, screening_agent=ScreeningAgent(FakeLLM()))
+                    return asyncio.run(steps.screen_all(run_id, PlanRef(plan_id, 1), actor_id=self.caller_id))
+
+                def decisions():
+                    with session() as db:
+                        return {
+                            row.candidate_id: (row.source, row.prompt_version, row.model, row.decision, row.version)
+                            for row in db.scalars(select(ScreeningDecision).where(
+                                ScreeningDecision.candidate_id.in_(ordered),
+                            ))
+                        }
+
+                if scenario == "budget":
+                    self.assertEqual(screen(cap=2), "over_budget")
+                    self.assertEqual((calls, decisions()), ([], {}))
+                    manual(ordered[0])
+                    manual(ordered[1])
+                    before = decisions()
+                    self.assertEqual(screen(cap=2), "over_budget")
+                    self.assertEqual((calls, decisions()), ([], before))
+                    self.assertEqual(screen(cap=3, mode="fixed"), "completed")
+                    after = decisions()
+                    self.assertEqual(after[ordered[2]][:3], ("agent", "fixed.v1", "fixed"))
+                    self.assertEqual({key: after[key] for key in before}, before)
+                    self.assertEqual(screen(cap=1), "completed")
+                    self.assertEqual((calls, decisions()), ([], after))
+                elif scenario in ("rejected", "timeout"):
+                    self.assertEqual(screen(), "failed")
+                    self.assertEqual(calls.count(target), 2)
+                    self.assertEqual(set(decisions()), {ordered[0], ordered[2]})
+                elif scenario == "provider":
+                    self.assertEqual(screen(), "failed")
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(set(decisions()), {ordered[0]})
+                elif scenario == "manual":
+                    self.assertEqual(screen(), "completed")
+                    after = decisions()
+                    self.assertEqual(after[ordered[0]], ("manual", None, None, "exclude", 1))
+                    self.assertEqual(len(after), 3)
+                    call_count = len(calls)
+                    self.assertEqual(screen(), "completed")
+                    self.assertEqual((len(calls), decisions()), (call_count, after))
+                elif scenario == "cancelled":
+                    self.assertEqual(screen(), "blocked")
+                    self.assertEqual(set(decisions()), {ordered[0]})
+                else:
+                    self.assertEqual(screen(), "completed")
+                    self.assertEqual(calls, [])
+                    self.assertEqual(decisions()[ordered[0]], ("rule", None, None, "uncertain", 1))
+
     def test_workflow_search_resumes_and_classifies_provider_failures(self):
         from datetime import timedelta
         from unittest.mock import Mock
