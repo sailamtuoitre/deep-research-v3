@@ -331,6 +331,66 @@ class RunsApiTest(TestCase):
             facts = repository.attempt_facts(db, plan_id=plan_id, iteration=2)
         self.assertEqual([fact.error_code for fact in facts if fact.source == retry.source], ["interrupted", "bad_request"])
 
+    def test_search_fills_only_missing_abstract_and_screening_accepts_rule_provenance(self):
+        from dataclasses import replace
+
+        from sqlalchemy.exc import IntegrityError
+
+        from app.module_screening import repository as screening_repo
+        from app.module_screening.schemas import AgentDecisionResponse
+        from app.module_search import repository as search_repo
+        from app.module_search.models import Paper, RunCandidate
+
+        run, _, approval = self._create_pending_approval()
+        run_id = UUID(run["id"])
+        plan_id = UUID(approval["snapshot"]["plan_id"])
+        abstract = "The first available abstract."
+        hit = SearchHit(None, "Abstract fixture", (), doi=f"10.1234/{uuid4()}")
+
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db, db.begin():
+            attempt = search_repo.insert_attempt(db, plan_id=plan_id, source="europe_pmc", query="abstract")
+            search_repo.store_hits(db, attempt=attempt, hits=[hit])
+            candidate = db.scalar(select(RunCandidate).where(RunCandidate.plan_id == plan_id))
+            paper_id, candidate_id = candidate.paper_id, candidate.id
+            self.assertIsNone(db.get_one(Paper, paper_id).abstract)
+
+            search_repo.store_hits(db, attempt=attempt, hits=[replace(hit, abstract=abstract)])
+            search_repo.store_hits(db, attempt=attempt, hits=[
+                replace(hit, abstract="An alternative abstract."),
+                hit,
+            ])
+            db.flush()
+            db.expire_all()
+            self.assertEqual(db.get_one(Paper, paper_id).abstract, abstract)
+
+            decision = dict(
+                candidate_id=candidate_id, decision="uncertain", criterion_ids=[],
+                reason="abstract_missing", actor_id=self.caller_id,
+            )
+            manual = screening_repo.insert_decision(db, **decision)
+            rule = screening_repo.insert_decision(db, source="rule", **decision)
+            agent = screening_repo.insert_decision(
+                db, source="agent", prompt_version="fixed.v1", model="fixed", **decision,
+            )
+            self.assertEqual([manual.source, rule.source, agent.source], ["manual", "rule", "agent"])
+            dto = AgentDecisionResponse.model_validate(rule)
+            self.assertIsNone(dto.prompt_version)
+            self.assertIsNone(dto.model)
+            self.assertEqual(dto.source, "rule")
+            for source, metadata in (
+                ("rule", {"prompt_version": "fixed.v1", "model": "fixed"}),
+                ("manual", {"model": "fixed"}),
+                ("agent", {}),
+                ("unexpected", {}),
+            ):
+                with self.subTest(source=source), self.assertRaises(IntegrityError), db.begin_nested():
+                    screening_repo.insert_decision(db, source=source, **metadata, **decision)
+
+        response = self.client.get(f"/api/v1/runs/{run_id}/screening/candidates/{candidate_id}/decisions")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()), 3)
+        self.assertTrue(all("source" not in item for item in response.json()))
+
     def test_search_resolves_preprint_doi_and_rejects_split_identity(self):
         from app.module_search.domain import IdentityConflict
         from app.module_search.repository import _resolve_paper

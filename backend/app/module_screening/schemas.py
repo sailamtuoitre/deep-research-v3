@@ -29,9 +29,9 @@ class DecisionResponse(BaseModel):
 
 
 class AgentDecisionResponse(DecisionResponse):
-    source: Literal["agent"]
-    prompt_version: str
-    model: str
+    source: Literal["agent", "rule"]
+    prompt_version: str | None
+    model: str | None
 
 
 class CriteriaResponse(BaseModel):

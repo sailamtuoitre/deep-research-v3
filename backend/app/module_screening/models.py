@@ -14,7 +14,7 @@ class ScreeningDecision(Base):
         UniqueConstraint("candidate_id", "version"),
         CheckConstraint("decision IN ('include', 'exclude', 'uncertain')", name="ck_screening_decision"),
         CheckConstraint(
-            "(source = 'manual' AND prompt_version IS NULL AND model IS NULL) OR "
+            "(source IN ('manual', 'rule') AND prompt_version IS NULL AND model IS NULL) OR "
             "(source = 'agent' AND prompt_version IS NOT NULL AND model IS NOT NULL)",
             name="ck_screening_decision_provenance",
         ),
