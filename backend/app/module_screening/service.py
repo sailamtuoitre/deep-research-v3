@@ -27,6 +27,7 @@ from .schemas import AgentDecisionResponse, CriteriaResponse, DecisionCreate, De
 
 
 logger = getLogger(__name__)
+MAX_ABSTRACT_CHARS = 3000
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class _ScreeningSnapshot:
     run_version: int
     plan_id: UUID
     plan_version: int
-    latest_decision_version: int | None
+    latest_decision_version: int
     latest_decision_source: str | None
     context: ScreeningContext
 
@@ -78,14 +79,14 @@ def _screening_plan(db: Session, run: Run, candidate_plan_id: UUID) -> PlanRespo
 def _insert_decision(
     db: Session, *, caller_id: UUID, candidate_id: UUID, request: DecisionCreate | ScreeningProposal,
     criteria: dict[str, str], source: str = "manual", prompt_version: str | None = None,
-    model: str | None = None,
+    model: str | None = None, version: int | None = None,
 ) -> ScreeningDecision:
     if any(criterion_id not in criteria for criterion_id in request.criterion_ids):
         raise ScreeningConflict("All criterion IDs must belong to the current approved plan.")
     return repository.insert_decision(
         db, candidate_id=candidate_id, decision=Decision(request.decision).value,
         criterion_ids=list(dict.fromkeys(request.criterion_ids)), reason=request.reason,
-        actor_id=caller_id, source=source, prompt_version=prompt_version, model=model,
+        actor_id=caller_id, source=source, prompt_version=prompt_version, model=model, version=version,
     )
 
 
@@ -95,26 +96,26 @@ def _agent_snapshot(db: Session, caller_id: UUID, run_id: UUID, candidate_id: UU
     candidate = search.get_candidate_text(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
     if candidate is None:
         raise CandidateNotFound("Candidate not found.")
-    plan = _screening_plan(db, run, candidate.plan_id)
+    if run.status != RunStatus.SEARCHING:
+        raise StaleRunOrPlan("Screening requires an active Search run.")
+    criteria = get_criteria(db, caller_id=caller_id, run_id=run_id)
+    if candidate.plan_id != criteria.plan_id:
+        raise StaleRunOrPlan("Candidate does not belong to the current approved plan.")
     latest = repository.get_latest_decision(db, candidate_id=candidate_id)
     return _ScreeningSnapshot(
-        run_version=run.state_version, plan_id=plan.id, plan_version=plan.version,
-        latest_decision_version=latest.version if latest else None,
+        run_version=run.state_version, plan_id=criteria.plan_id, plan_version=criteria.plan_version,
+        latest_decision_version=latest.version if latest else 0,
         latest_decision_source=latest.source if latest else None,
         context=ScreeningContext(
             candidate_id=candidate_id, title=candidate.title,
-            abstract=candidate.abstract,
-            criteria=[CriterionRef(id=key, text=text) for key, text in approved_criteria(plan.criteria).items()],
+            abstract=candidate.abstract[:MAX_ABSTRACT_CHARS] if candidate.abstract is not None else None,
+            criteria=[CriterionRef(id=key, text=text) for key, text in criteria.criteria.items()],
         ),
     )
 
 
 def _marker(snapshot: _ScreeningSnapshot) -> DecisionMarker:
-    return DecisionMarker(
-        candidate_id=snapshot.context.candidate_id, run_version=snapshot.run_version,
-        plan_id=snapshot.plan_id, plan_version=snapshot.plan_version,
-        latest_decision_version=snapshot.latest_decision_version,
-    )
+    return DecisionMarker(snapshot.plan_id, snapshot.latest_decision_version)
 
 
 def _approved_screening_plan(
@@ -143,6 +144,14 @@ def count_undecided(
         return repository.count_undecided(db, plan_id=plan.id)
 
 
+def count_plan_candidates(
+    db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID,
+) -> int:
+    with db.begin():
+        candidates = search.list_candidates(db, caller_id=caller_id, run_id=run_id)
+        return sum(candidate.plan_id == plan_id for candidate in candidates)
+
+
 def build_agent_context(
     db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
 ) -> tuple[ScreeningContext, DecisionMarker]:
@@ -162,16 +171,10 @@ def record_agent_decision(
                 current = _agent_snapshot(db, caller_id, run_id, candidate_id)
             except (CandidateNotFound, ApprovalConflict, ScreeningConflict) as error:
                 raise StaleRunOrPlan("The run or approved plan changed during Screening.") from error
-            current_marker = _marker(current)
+            if current.plan_id != marker.plan_id:
+                raise StaleRunOrPlan("The approved plan changed during Screening.")
             if (
-                current_marker.candidate_id != marker.candidate_id
-                or current_marker.run_version != marker.run_version
-                or current_marker.plan_id != marker.plan_id
-                or current_marker.plan_version != marker.plan_version
-            ):
-                raise StaleRunOrPlan("The run or approved plan changed during Screening.")
-            if (
-                current_marker.latest_decision_version != marker.latest_decision_version
+                current.latest_decision_version != marker.latest_version
                 or current.latest_decision_source == "manual"
             ):
                 raise StaleScreeningContext("The candidate already has a newer or manual decision.")
@@ -187,11 +190,13 @@ def record_agent_decision(
             elif source != "agent" or not prompt_version or not model:
                 raise ScreeningConflict("Agent decisions require model and prompt provenance.")
 
-            row = _insert_decision(
-                db, caller_id=caller_id, candidate_id=candidate_id, request=proposal,
-                criteria={item.id: item.text for item in current.context.criteria},
-                source=source, prompt_version=prompt_version, model=model,
-            )
+            with db.begin_nested():
+                row = _insert_decision(
+                    db, caller_id=caller_id, candidate_id=candidate_id, request=proposal,
+                    criteria={item.id: item.text for item in current.context.criteria},
+                    source=source, prompt_version=prompt_version, model=model,
+                    version=marker.latest_version + 1,
+                )
             response = AgentDecisionResponse.model_validate(row)
     except IntegrityError as error:
         diagnostic = getattr(error.orig, "diag", None)

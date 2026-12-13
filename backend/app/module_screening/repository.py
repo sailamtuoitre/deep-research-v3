@@ -8,17 +8,22 @@ from app.module_search.models import RunCandidate
 from .models import ScreeningDecision
 
 
+def latest_decision_version(db: Session, candidate_id: UUID) -> int:
+    return db.scalar(
+        select(func.max(ScreeningDecision.version)).where(ScreeningDecision.candidate_id == candidate_id)
+    ) or 0
+
+
 def insert_decision(
     db: Session, *, candidate_id: UUID, decision: str, criterion_ids: list[str],
     reason: str, actor_id: UUID, source: str = "manual",
-    prompt_version: str | None = None, model: str | None = None,
+    prompt_version: str | None = None, model: str | None = None, version: int | None = None,
 ) -> ScreeningDecision:
     # The service holds the run lock while assigning the next version.
-    latest = db.scalar(
-        select(func.max(ScreeningDecision.version)).where(ScreeningDecision.candidate_id == candidate_id)
-    )
+    if version is None:
+        version = latest_decision_version(db, candidate_id) + 1
     row = ScreeningDecision(
-        candidate_id=candidate_id, version=(latest or 0) + 1, decision=decision,
+        candidate_id=candidate_id, version=version, decision=decision,
         criterion_ids=criterion_ids, reason=reason, actor_id=actor_id,
         source=source, prompt_version=prompt_version, model=model,
     )

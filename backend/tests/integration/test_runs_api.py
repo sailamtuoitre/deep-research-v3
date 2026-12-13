@@ -419,7 +419,8 @@ class RunsApiTest(TestCase):
             self.assertEqual(_resolve_paper(db, metadata).id, paper.id)
 
     def test_screening_context_and_decisions_use_current_plan_and_marker(self):
-        from app.module_screening import service
+        from app.module_planning.models import ResearchPlan
+        from app.module_screening import repository, service
         from app.module_screening.agent import FixedScreeningAgent, ScreeningProposal
         from app.module_screening.domain import StaleRunOrPlan, StaleScreeningContext
         from app.module_screening.models import ScreeningDecision
@@ -430,7 +431,7 @@ class RunsApiTest(TestCase):
         plan_id = UUID(approval["snapshot"]["plan_id"])
         pmc = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
         pmc.search.return_value = [
-            SearchHit("52345", "With abstract", (), abstract="First summary."),
+            SearchHit("52345", "With abstract", (), abstract="x" * 3100),
             SearchHit("52346", "Without abstract", ()),
             SearchHit("52347", "Manual decision", (), abstract="Third summary."),
             SearchHit("52348", "Cancelled run", (), abstract="Fourth summary."),
@@ -475,7 +476,12 @@ class RunsApiTest(TestCase):
         fixed = FixedScreeningAgent()
         candidate = ids["With abstract"]
         ctx, marker = context_for(candidate)
-        self.assertEqual(ctx.abstract, "First summary.")
+        self.assertEqual(ctx.abstract, "x" * 3000)
+        self.assertEqual((marker.plan_id, marker.latest_version), (plan_id, 0))
+        with session() as db:
+            self.assertEqual(get_candidate_text(db, candidate_id=candidate, **kwargs),
+                             ("With abstract", "x" * 3100, plan_id))
+            self.assertEqual(repository.latest_decision_version(db, candidate), 0)
         criteria = self.client.get(f"{base}/screening/criteria").json()["criteria"]
         self.assertEqual({criterion.id: criterion.text for criterion in ctx.criteria}, criteria)
         result = asyncio.run(fixed.propose(ctx))
@@ -488,7 +494,8 @@ class RunsApiTest(TestCase):
         _, agent_marker = context_for(candidate)
 
         def insert_duplicate(db, **values):
-            db.add(ScreeningDecision(version=agent.version, **values))
+            values["version"] = agent.version
+            db.add(ScreeningDecision(**values))
             db.flush()
 
         with patch.object(service.repository, "insert_decision", side_effect=insert_duplicate):
@@ -522,6 +529,13 @@ class RunsApiTest(TestCase):
             store(manual, fresh_manual_marker, result.output, **provenance)
         self.assertEqual(len(self.client.get(f"{base}/screening/candidates/{manual}/decisions").json()), 1)
 
+        with session() as db:
+            self.assertEqual(service.count_plan_candidates(db, plan_id=plan_id, **kwargs), 4)
+        with session() as db:
+            self.assertEqual(service.count_plan_candidates(db, plan_id=uuid4(), **kwargs), 0)
+        with session() as db:
+            self.assertEqual(repository.latest_decision_version(db, candidate), 1)
+
         cancelled = ids["Cancelled run"]
         _, cancelled_marker = context_for(cancelled)
         with session() as db:
@@ -533,6 +547,25 @@ class RunsApiTest(TestCase):
         with self.assertRaises(StaleRunOrPlan):
             store(cancelled, cancelled_marker, result.output, **provenance)
         self.assertEqual(self.client.get(f"{base}/screening/candidates/{cancelled}/decisions").json(), [])
+
+        with session() as db, db.begin():
+            current = db.get_one(ResearchPlan, plan_id)
+            db.add(ResearchPlan(
+                run_id=run_id, version=2, subquestions=current.subquestions, criteria=current.criteria,
+                queries=current.queries, sources=current.sources,
+            ))
+            db.get_one(ResearchRun, run_id).status = "pending_a1"
+        next_approval = self.client.post(f"{base}/approvals")
+        self.assertEqual(next_approval.status_code, 201, next_approval.text)
+        next_gate = next_approval.json()
+        response = self.client.post(
+            f"/api/v1/approvals/{next_gate['id']}/decision",
+            json={"snapshot_id": next_gate["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        with self.assertRaises(StaleRunOrPlan):
+            store(cancelled, cancelled_marker, result.output, **provenance)
 
     def test_screening_agent_validates_membership_and_rejects_a_stale_proposal(self):
         from app.module_screening import service

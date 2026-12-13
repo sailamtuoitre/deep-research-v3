@@ -27,11 +27,8 @@ class StaleRunOrPlan(StaleContext):
 
 @dataclass(frozen=True)
 class DecisionMarker:
-    candidate_id: UUID
-    run_version: int
     plan_id: UUID
-    plan_version: int
-    latest_decision_version: int | None
+    latest_version: int
 
 
 class CandidateNotFound(LookupError):

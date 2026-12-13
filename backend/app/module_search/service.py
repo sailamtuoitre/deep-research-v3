@@ -1,5 +1,5 @@
-from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import NamedTuple
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -187,12 +187,10 @@ def get_candidate(
     return CandidateResponse.model_validate(candidate) if candidate is not None else None
 
 
-@dataclass(frozen=True)
-class CandidateText:
-    candidate_id: UUID
-    plan_id: UUID
+class CandidateText(NamedTuple):
     title: str
     abstract: str | None
+    plan_id: UUID
 
 
 def get_candidate_text(
@@ -203,4 +201,4 @@ def get_candidate_text(
     row = repository.find_candidate(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])
     if row is None:
         return None
-    return CandidateText(row.id, row.plan_id, row.paper.title, row.paper.abstract)
+    return CandidateText(row.paper.title, row.paper.abstract, row.plan_id)
