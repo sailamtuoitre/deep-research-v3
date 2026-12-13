@@ -151,10 +151,12 @@ class RunsApiTest(TestCase):
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
 
-    def test_workflow_plans_waits_for_a1_and_resumes_search(self):
+    def test_workflow_plans_waits_for_a1_and_resumes_through_screening(self):
         from unittest.mock import Mock
 
         from app.module_planning.agent import PlanningAgent
+        from app.module_screening.agent import ScreeningAgent
+        from app.module_screening.models import ScreeningDecision
         from app.workflow.graph import run_workflow
         from app.workflow.steps import ServiceSteps
 
@@ -162,15 +164,34 @@ class RunsApiTest(TestCase):
         run_id = UUID(run["id"])
         arxiv, pmc = Mock(), Mock()
         arxiv.search.return_value = []
-        pmc.search.return_value = [SearchHit("7654321", "Workflow result", ())]
-        steps = ServiceSteps(
-            lambda: Session(self.connection, join_transaction_mode="create_savepoint"),
-            agent=PlanningAgent(DefaultPlanningLLM()),
-            search_sources={"europe_pmc": pmc, "arxiv": arxiv},
-        )
+        pmc.search.return_value = [
+            SearchHit(None, "Workflow rule result", (), doi=f"10.1234/{uuid4()}"),
+            SearchHit(None, "Workflow agent result", (), doi=f"10.1234/{uuid4()}", abstract="Eligible abstract."),
+        ]
+        calls = []
+
+        class FakeScreeningLLM:
+            async def generate(self, request, output_type):
+                payload = json.loads(request.data)
+                calls.append(payload)
+                return LLMResult(output_type.model_validate({
+                    "decision": "include", "criterion_ids": [payload["criteria"][0]["id"]],
+                    "reason": "Fixture matches the approved criterion.",
+                }), "b6-fixture", 3)
+
+        settings = get_settings().model_copy(update={"screening_agent": "llm"})
+
+        def steps():
+            return ServiceSteps(
+                lambda: Session(self.connection, join_transaction_mode="create_savepoint"),
+                agent=PlanningAgent(DefaultPlanningLLM()),
+                search_sources={"europe_pmc": pmc, "arxiv": arxiv},
+                settings=settings, screening_agent=ScreeningAgent(FakeScreeningLLM()),
+            )
 
         def invoke():
-            return asyncio.run(run_workflow(run_id, actor_id=self.caller_id, steps=steps))
+            # Rebuild the graph and adapter so resume depends on PostgreSQL.
+            return asyncio.run(run_workflow(run_id, actor_id=self.caller_id, steps=steps()))
 
         waiting = invoke()
         self.assertEqual(waiting["approval_outcome"], "pending")
@@ -186,19 +207,45 @@ class RunsApiTest(TestCase):
         resumed = invoke()
         self.assertEqual(resumed["search_status"], "completed")
         self.assertEqual(resumed["screening_status"], "completed")
-        candidate, = self.client.get(f"/api/v1/runs/{run_id}/search/candidates").json()
-        decisions = f"/api/v1/runs/{run_id}/screening/candidates/{candidate['id']}/decisions"
-        decision, = self.client.get(decisions).json()
-        self.assertEqual((decision["decision"], decision["reason"]), ("uncertain", "abstract_missing"))
-        self.assertEqual(asyncio.run(steps.load_state(run_id, actor_id=self.caller_id))["entry"], "reading")
-        self.assertEqual(self.client.get(decisions).json(), [decision])
         self.assertEqual(resumed["plan_id"], waiting["plan_id"])
-        self.assertEqual(invoke()["search_status"], "completed")
+        candidates_url = f"/api/v1/runs/{run_id}/search/candidates"
+        attempts_url = f"/api/v1/runs/{run_id}/search/attempts"
+        candidates = self.client.get(candidates_url).json()
+        attempts = self.client.get(attempts_url).json()
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(row["plan_id"] == str(waiting["plan_id"]) for row in candidates + attempts))
+        attempt_ids = {attempt["id"] for attempt in attempts}
+
+        def history():
+            result = {}
+            for candidate in candidates:
+                self.assertTrue(candidate["provenance"])
+                self.assertTrue(all(item["attempt_id"] in attempt_ids for item in candidate["provenance"]))
+                url = f"/api/v1/runs/{run_id}/screening/candidates/{candidate['id']}/decisions"
+                decision, = self.client.get(url).json()
+                with Session(self.connection, join_transaction_mode="create_savepoint") as db:
+                    row = db.get_one(ScreeningDecision, UUID(decision["id"]))
+                    result[candidate["paper"]["title"]] = (
+                        decision["id"], row.decision, row.reason, row.source, row.prompt_version, row.model,
+                    )
+            return result
+
+        decisions = history()
+        self.assertEqual(decisions["Workflow rule result"][1:], ("uncertain", "abstract_missing", "rule", None, None))
+        self.assertEqual(decisions["Workflow agent result"][1:], (
+            "include", "Fixture matches the approved criterion.", "agent", "screening.v1", "b6-fixture",
+        ))
+        self.assertEqual([payload["title"] for payload in calls], ["Workflow agent result"])
+        self.assertEqual(asyncio.run(steps().load_state(run_id, actor_id=self.caller_id))["entry"], "reading")
+
+        self.assertEqual(invoke()["screening_status"], "completed")
+        self.assertEqual(self.client.get(attempts_url).json(), attempts)
+        self.assertEqual(self.client.get(candidates_url).json(), candidates)
+        self.assertEqual(history(), decisions)
+        self.assertEqual(len(calls), 1)
         pmc.search.assert_called_once_with("Workflow handoff")
         arxiv.search.assert_called_once_with("Workflow handoff")
-        attempts = self.client.get(f"/api/v1/runs/{run_id}/search/attempts").json()
-        self.assertEqual(len(attempts), 2)
-        self.assertTrue(all(item["plan_id"] == str(waiting["plan_id"]) for item in attempts))
 
     def test_screen_all_postgres_budget_provider_and_manual_matrix(self):
         from unittest.mock import patch
