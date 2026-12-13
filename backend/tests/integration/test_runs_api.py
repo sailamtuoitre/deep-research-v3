@@ -151,6 +151,48 @@ class RunsApiTest(TestCase):
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
 
+    def test_workflow_plans_waits_for_a1_and_resumes_search(self):
+        from unittest.mock import Mock
+
+        from app.module_planning.agent import PlanningAgent
+        from app.workflow.graph import run_workflow
+        from app.workflow.steps import ServiceSteps
+
+        run = self.client.post("/api/v1/runs", json={"question": "Workflow handoff"}).json()
+        run_id = UUID(run["id"])
+        arxiv, pmc = Mock(), Mock()
+        arxiv.search.return_value = []
+        pmc.search.return_value = [SearchHit("7654321", "Workflow result", ())]
+        steps = ServiceSteps(
+            lambda: Session(self.connection, join_transaction_mode="create_savepoint"),
+            agent=PlanningAgent(DefaultPlanningLLM()),
+            search_sources={"europe_pmc": pmc, "arxiv": arxiv},
+        )
+
+        def invoke():
+            return asyncio.run(run_workflow(run_id, actor_id=self.caller_id, steps=steps))
+
+        waiting = invoke()
+        self.assertEqual(waiting["approval_outcome"], "pending")
+        self.assertNotIn("search_status", waiting)
+        pmc.search.assert_not_called()
+        arxiv.search.assert_not_called()
+        response = self.client.post(
+            f"/api/v1/approvals/{waiting['approval_id']}/decision",
+            json={"snapshot_id": str(waiting["snapshot_id"]), "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        resumed = invoke()
+        self.assertEqual(resumed["search_status"], "completed")
+        self.assertEqual(resumed["plan_id"], waiting["plan_id"])
+        self.assertEqual(invoke()["search_status"], "completed")
+        pmc.search.assert_called_once_with("Workflow handoff")
+        arxiv.search.assert_called_once_with("Workflow handoff")
+        attempts = self.client.get(f"/api/v1/runs/{run_id}/search/attempts").json()
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(item["plan_id"] == str(waiting["plan_id"]) for item in attempts))
+
     def test_workflow_search_resumes_and_classifies_provider_failures(self):
         from datetime import timedelta
         from unittest.mock import Mock

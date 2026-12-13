@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -8,7 +9,7 @@ from app.module_runs.domain import Run, RunRuleViolation, plan_ready_for_a1
 
 from . import repository
 from .agent import PlanningAgent, PlanningContext, PlanProposal
-from .domain import Plan
+from .domain import Plan, PlanView
 
 SUPPORTED_SOURCES = ("europe_pmc", "arxiv")
 MAX_PLANNING_QUERIES = 5
@@ -75,3 +76,49 @@ async def create_initial_plan(
 def list_plans(db: Session, *, caller_id: UUID, run_id: UUID) -> list[Plan]:
     run = runs.get_run(db, caller_id=caller_id, run_id=run_id)
     return repository.list_plans(db, run_id=run.id)
+
+
+def _to_view(plan: Plan) -> PlanView:
+    subquestions = [
+        {"id": f"sq{i}", "text": item} if isinstance(item, str) else dict(item)
+        for i, item in enumerate(plan.subquestions, start=1)
+    ]
+    if isinstance(plan.criteria, dict):
+        legacy_criteria = (
+            (kind, text)
+            for kind in ("inclusion", "exclusion")
+            for text in plan.criteria.get(kind, [])
+        )
+        criteria = [
+            {"id": f"c{i}", "kind": kind, "text": text}
+            for i, (kind, text) in enumerate(legacy_criteria, start=1)
+        ]
+    else:
+        criteria = [dict(item) for item in plan.criteria]
+
+    legacy_queries = (
+        (source, item)
+        for source in plan.sources
+        for item in plan.queries
+        if isinstance(item, str)
+    )
+    queries = [dict(item) for item in plan.queries if not isinstance(item, str)]
+    queries.extend(
+        {"id": f"q{i}", "source": source, "text": text}
+        for i, (source, text) in enumerate(legacy_queries, start=1)
+    )
+    return PlanView(plan.id, plan.run_id, plan.version, subquestions, criteria, queries, list(plan.sources))
+
+
+class PlanningService:
+    def __init__(self, session_factory: Callable[[], Session]) -> None:
+        self._session_factory = session_factory
+
+    async def get_current_plan(self, run_id: UUID, *, actor_id: UUID) -> PlanView | None:
+        return await run_in_threadpool(self._get_current_plan, run_id, actor_id)
+
+    def _get_current_plan(self, run_id: UUID, actor_id: UUID) -> PlanView | None:
+        with self._session_factory() as db:
+            runs.get_run(db, caller_id=actor_id, run_id=run_id)
+            plan = repository.find_current_plan(db, run_id=run_id)
+            return _to_view(plan) if plan is not None else None

@@ -59,14 +59,16 @@ def _matches(snapshot, run: Run, plan, digest: str) -> bool:
     )
 
 
-def is_current(db: Session, request, run: Run) -> bool:
-    if request.status != "pending":
-        return False
+def matches_current_snapshot(db: Session, request, run: Run) -> bool:
     try:
         plan, payload = _current_evidence(db, run)
     except ApprovalConflict:
         return False
     return _matches(request.snapshot, run, plan, content_hash(payload))
+
+
+def is_current(db: Session, request, run: Run) -> bool:
+    return request.status == "pending" and matches_current_snapshot(db, request, run)
 
 
 def create_request(db: Session, *, caller_id: UUID, run_id: UUID) -> tuple[ApprovalResponse, bool]:

@@ -16,6 +16,21 @@ def list_requests(db: Session, run_id: UUID, *, gate: str = "A1") -> list[Approv
     return list(db.scalars(stmt))
 
 
+def find_latest_request(db: Session, run_id: UUID, *, gate: str) -> ApprovalRequest | None:
+    return db.scalar(
+        select(ApprovalRequest)
+        .join(ApprovalSnapshot, ApprovalSnapshot.id == ApprovalRequest.snapshot_id)
+        .where(ApprovalRequest.run_id == run_id, ApprovalRequest.gate == gate)
+        .order_by(
+            ApprovalSnapshot.plan_version.desc(),
+            ApprovalSnapshot.run_state_version.desc(),
+            ApprovalRequest.created_at.desc(),
+            ApprovalRequest.id.desc(),
+        )
+        .limit(1)
+    )
+
+
 def find_pending(db: Session, run_id: UUID, *, gate: str = "A1") -> ApprovalRequest | None:
     stmt = select(ApprovalRequest).where(
         ApprovalRequest.run_id == run_id,

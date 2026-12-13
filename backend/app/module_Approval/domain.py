@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from hashlib import sha256
 import json
 from typing import Any
@@ -17,6 +17,23 @@ class ApprovedEvidenceSnapshot:
     id: UUID
     plan_id: UUID
     evidence: tuple[ApprovedEvidence, ...]
+
+
+class GateOutcome(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REVISION = "revision_requested"
+    REJECTED = "rejected"
+    STALE = "stale"
+
+
+@dataclass(frozen=True)
+class GateView:
+    outcome: GateOutcome
+    approval_id: UUID | None
+    snapshot_id: UUID | None
+    plan_id: UUID | None
 
 
 class Decision(str, Enum):
