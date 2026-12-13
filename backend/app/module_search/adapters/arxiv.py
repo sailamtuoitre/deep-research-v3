@@ -1,4 +1,3 @@
-import re
 from datetime import date
 from http.client import HTTPException
 from threading import Lock
@@ -8,12 +7,11 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 from xml.etree import ElementTree as ET
 
-from ..domain import SearchHit, SearchProviderError
+from ..domain import SearchHit, SearchProviderError, normalize_arxiv_id, provider_timeout_seconds
 
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
-_ARXIV_ID = re.compile(r"(\d{4}\.\d{4,5}|[a-zA-Z.-]+/\d{7})(?:v\d+)?")
 _request_lock = Lock()
 _next_request = 0.0
 
@@ -47,13 +45,14 @@ def _fetch(url: str) -> bytes:
     with _request_lock:
         sleep(max(0.0, _next_request - monotonic()))
         _next_request = monotonic() + 3
-        with urlopen(url, timeout=10) as response:
+        with urlopen(url, timeout=provider_timeout_seconds()) as response:
             return response.read()
 
 
 def _to_hit(entry: ET.Element) -> SearchHit:
     url = urlsplit(entry.findtext(f"{_ATOM}id", "").strip())
-    arxiv_id = _ARXIV_ID.fullmatch(url.path.removeprefix("/abs/"))
+    record_id = url.path.removeprefix("/abs/")
+    arxiv_id = normalize_arxiv_id(record_id)
     title = " ".join(entry.findtext(f"{_ATOM}title", "").split())
     if url.hostname not in ("arxiv.org", "export.arxiv.org") or not url.path.startswith("/abs/") or not arxiv_id or not title:
         raise ValueError("Invalid arXiv entry")
@@ -61,13 +60,13 @@ def _to_hit(entry: ET.Element) -> SearchHit:
     return SearchHit(
         pmid=None,
         title=title,
-        authors=[
+        authors=tuple(
             name.strip() for name in (
                 author.findtext(f"{_ATOM}name", "") for author in entry.findall(f"{_ATOM}author")
             ) if name.strip()
-        ],
+        ),
         published_year=date.fromisoformat(published[:10]).year if published else None,
         doi=entry.findtext(f"{_ARXIV}doi"),
-        source_record_id=arxiv_id[0],
-        arxiv_id=arxiv_id[1],
+        source_record_id=record_id,
+        arxiv_id=arxiv_id,
     )

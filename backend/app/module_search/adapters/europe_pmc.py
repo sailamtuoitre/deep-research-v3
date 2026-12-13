@@ -4,7 +4,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from ..domain import SearchHit, SearchProviderError
+from ..domain import SearchHit, SearchProviderError, provider_timeout_seconds
 
 
 class EuropePmcSource:
@@ -13,7 +13,7 @@ class EuropePmcSource:
     def search(self, query: str) -> list[SearchHit]:
         params = urlencode({"query": query, "format": "json", "resultType": "lite", "pageSize": 20})
         try:
-            with urlopen(f"{self.url}?{params}", timeout=10) as response:
+            with urlopen(f"{self.url}?{params}", timeout=provider_timeout_seconds()) as response:
                 payload = json.load(response)
         except TimeoutError as error:
             raise SearchProviderError("timeout") from error
@@ -51,7 +51,8 @@ def _to_hit(record: dict) -> SearchHit:
         raise ValueError("Invalid Europe PMC record")
     year = record.get("pubYear")
     return SearchHit(
-        pmid=pmid, title=title, authors=[author.strip() for author in author_string.split(",") if author.strip()],
+        pmid=pmid, title=title,
+        authors=tuple(author.strip() for author in author_string.split(",") if author.strip()),
         published_year=int(year) if str(year).isascii() and str(year).isdecimal() else None,
         doi=doi, source_record_id=record_id, source_collection=collection,
     )

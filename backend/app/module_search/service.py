@@ -1,49 +1,75 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.module_Approval.domain import ApprovalConflict
 from app.module_Approval.service import get_approved_plan
 from app.module_planning import service as planning
+from app.module_planning.schemas import PlanResponse
 from app.module_runs import service as runs
-from app.module_runs.domain import RunStatus
+from app.module_runs.domain import Run, RunStatus
 
 from . import repository
 from .domain import (
-    AttemptFacts, AttemptStatus, IdentityConflict, SearchConflict, SearchProgress, SearchProviderError,
+    AttemptStatus, IdentityConflict, SearchConflict, SearchPair, SearchProgress, SearchProviderError,
     build_progress, source_pairs,
 )
 from .models import SearchAttempt
-from .repository import SEARCH_ITERATION
 from .ports import SearchSourcePort
 from .schemas import AttemptResponse, CandidateResponse
 
 
-def get_search_progress(db: Session, *, caller_id: UUID, run_id: UUID) -> SearchProgress:
-    """Read progress for the current A1-approved plan and its initial Search iteration."""
+class SearchBusyConflict(SearchConflict):
+    """Another Search attempt already owns this pair."""
+
+
+def get_search_progress(
+    db: Session, *, caller_id: UUID, run_id: UUID,
+    plan_id: UUID | None = None, iteration: int = repository.SEARCH_ITERATION,
+) -> SearchProgress:
     with db.begin():
-        run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
-        plan = get_approved_plan(db, run=run)
-        attempts = repository.list_attempts(db, plan_ids=[plan.id])
+        if plan_id is None:
+            run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
+            plan = get_approved_plan(db, run=run)
+        else:
+            plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
+            plan = next((item for item in plans if item.id == plan_id), None)
+            if plan is None:
+                raise SearchConflict("Search plan does not belong to this run.")
         return build_progress(
             source_pairs(plan.queries, plan.sources),
-            (
-                AttemptFacts(attempt.source, attempt.query, attempt.status, attempt.error_code)
-                for attempt in sorted(attempts, key=lambda item: item.attempt_no)
-                if attempt.iteration == SEARCH_ITERATION
-            ),
+            repository.attempt_facts(db, plan_id=plan.id, iteration=iteration),
         )
+
+
+def reap_interrupted(
+    db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID, iteration: int,
+) -> int:
+    with db.begin():
+        run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
+        _require_approved_plan(db, run, expected_plan_id=plan_id)
+        return repository.mark_interrupted(db, plan_id=plan_id, iteration=iteration)
+
+
+def _require_approved_plan(db: Session, run: Run, *, expected_plan_id: UUID | None) -> PlanResponse:
+    if run.status not in (RunStatus.READY_FOR_SEARCH, RunStatus.SEARCHING):
+        raise SearchConflict("Run must pass A1 before Search.")
+    plan = get_approved_plan(db, run=run)
+    if expected_plan_id is not None and plan.id != expected_plan_id:
+        raise SearchConflict("The approved plan changed before Search.")
+    return plan
 
 
 def execute_search(
     db: Session, *, caller_id: UUID, run_id: UUID, sources: dict[str, SearchSourcePort],
+    iteration: int = repository.SEARCH_ITERATION, only: frozenset[SearchPair] | None = None,
+    expected_plan_id: UUID | None = None,
 ) -> list[AttemptResponse]:
     with db.begin():
         run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
-        if run.status not in (RunStatus.READY_FOR_SEARCH, RunStatus.SEARCHING):
-            raise SearchConflict("Run must pass A1 before Search.")
-        plan = get_approved_plan(db, run=run)
+        plan = _require_approved_plan(db, run, expected_plan_id=expected_plan_id)
         if not plan.sources or any(source not in sources for source in plan.sources):
             raise SearchConflict("The approved plan must specify supported sources.")
         source_queries = source_pairs(plan.queries, plan.sources)
@@ -51,6 +77,10 @@ def execute_search(
             raise SearchConflict("The approved plan must contain non-empty queries.")
         if any(pair.source not in plan.sources for pair in source_queries):
             raise SearchConflict("An approved query refers to a source outside its plan.")
+        if only is not None:
+            source_queries = [pair for pair in source_queries if pair in only]
+        if not source_queries:
+            return []
         if run.status == RunStatus.READY_FOR_SEARCH:
             runs.record_search_started(db, run=run, plan_version=plan.version)
             run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
@@ -58,14 +88,31 @@ def execute_search(
     responses = []
     for pair in source_queries:
         source, query = pair.source, pair.query
-        with db.begin():
-            if not _is_current(db, caller_id, run_id, run.state_version, plan.id):
-                if not responses:
-                    raise SearchConflict("Run or approved plan changed before Search started.")
-                return responses
-            attempt_id = repository.insert_attempt(
-                db, plan_id=plan.id, source=source, query=query,
-            ).id
+        try:
+            with db.begin():
+                if not _is_current(db, caller_id, run_id, run.state_version, plan.id):
+                    if not responses:
+                        raise SearchConflict("Run or approved plan changed before Search started.")
+                    return responses
+                if only is not None:
+                    progress = build_progress(
+                        [pair], repository.attempt_facts(db, plan_id=plan.id, iteration=iteration),
+                    )
+                    if pair in progress.in_flight:
+                        raise SearchBusyConflict("A Search attempt is already running for this pair.")
+                    if pair not in progress.pending:
+                        continue
+                attempt_id = repository.insert_attempt(
+                    db, plan_id=plan.id, source=source, query=query, iteration=iteration,
+                ).id
+        except IntegrityError as error:
+            diagnostic = getattr(error.orig, "diag", None)
+            if (
+                getattr(error.orig, "sqlstate", None) == "23505"
+                and getattr(diagnostic, "constraint_name", None) == repository.RUNNING_ATTEMPT_INDEX
+            ):
+                raise SearchBusyConflict("A Search attempt is already running for this pair.") from error
+            raise
 
         try:
             hits = sources[source].search(query)
@@ -77,6 +124,9 @@ def execute_search(
         with db.begin():
             current = _is_current(db, caller_id, run_id, run.state_version, plan.id)
             attempt = db.get_one(SearchAttempt, attempt_id)
+            if attempt.status != AttemptStatus.RUNNING:
+                responses.append(AttemptResponse.model_validate(attempt))
+                return responses
             if not current:
                 attempt.status = AttemptStatus.SUPERSEDED.value
                 attempt.error_code = "stale_plan_or_run"

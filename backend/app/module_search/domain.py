@@ -4,6 +4,7 @@ from collections.abc import Iterable, Sequence
 import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
+from os import getenv
 from typing import NamedTuple
 
 from app.module_planning.domain import PlanQuery
@@ -115,6 +116,10 @@ def likely_same_work(a: SearchHit, b: SearchHit) -> bool:
 
 MAX_ATTEMPTS_PER_PAIR = 3
 PERMANENT_ERROR_CODES = frozenset({"bad_request"})
+
+
+def provider_timeout_seconds() -> float:
+    return float(getenv("SEARCH_PROVIDER_TIMEOUT_SECONDS", "10"))
 
 
 class AttemptStatus(StrEnum):

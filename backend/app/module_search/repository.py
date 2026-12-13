@@ -1,11 +1,10 @@
 from datetime import timedelta
-from os import getenv
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
-from .domain import AttemptFacts, AttemptStatus, IdentityConflict, SearchHit, identity_keys, likely_same_work, normalize_arxiv_id
+from .domain import AttemptFacts, AttemptStatus, IdentityConflict, SearchHit, identity_keys, likely_same_work, normalize_arxiv_id, provider_timeout_seconds
 from .models import Paper, RunCandidate, SearchAttempt
 
 
@@ -16,7 +15,7 @@ RUNNING_ATTEMPT_INDEX = "uq_search_attempt_running_pair"
 
 
 def _stale_cutoff():
-    provider_timeout = float(getenv("SEARCH_PROVIDER_TIMEOUT_SECONDS", "10"))
+    provider_timeout = provider_timeout_seconds()
     return func.clock_timestamp() - timedelta(seconds=2 * provider_timeout + 30)
 
 

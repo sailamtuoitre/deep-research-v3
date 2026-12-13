@@ -69,6 +69,9 @@ class RunsApiTest(TestCase):
         return run, url, response.json()
 
     def test_search_uses_approved_query_and_keeps_attempts_and_provenance(self):
+        from app.module_search.domain import SearchPair, SearchStatus
+        from app.module_search.service import get_search_progress
+
         run, _, approval = self._create_pending_approval()
         url = f"/api/v1/runs/{run['id']}/search"
         source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
@@ -89,6 +92,15 @@ class RunsApiTest(TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
 
+        expected_pairs = {
+            SearchPair("europe_pmc", "Review this plan?"),
+            SearchPair("arxiv", "Review this plan?"),
+        }
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db:
+            progress = get_search_progress(db, caller_id=self.caller_id, run_id=UUID(run["id"]))
+            self.assertEqual(progress.status, SearchStatus.INCOMPLETE)
+            self.assertEqual(progress.pending, expected_pairs)
+
         arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
         arxiv.search.side_effect = lambda query: [
             SearchHit(None, "arXiv example", [], source_record_id="2401.01234v2", arxiv_id="2401.01234"),
@@ -108,6 +120,11 @@ class RunsApiTest(TestCase):
         self.assertEqual(attempts[3]["result_count"], 0)
         self.assertEqual(attempts[4]["status"], "failed")
         self.assertEqual(attempts[4]["error_code"], "timeout")
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db:
+            progress = get_search_progress(db, caller_id=self.caller_id, run_id=UUID(run["id"]))
+            self.assertEqual(progress.status, SearchStatus.COMPLETED)
+            self.assertEqual(progress.succeeded, expected_pairs)
+            self.assertFalse(progress.pending)
         self.assertEqual(
             [row for row in self.client.get(f"{url}/attempts").json() if row["source"] == "europe_pmc"],
             attempts,
@@ -133,6 +150,99 @@ class RunsApiTest(TestCase):
         )
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
+
+    def test_search_claims_one_running_attempt_and_retries_expired_attempt(self):
+        from datetime import timedelta
+        from unittest.mock import Mock
+
+        from sqlalchemy import func, update
+
+        from app.module_search import repository, service
+        from app.module_search.domain import SearchPair
+        from app.module_search.models import SearchAttempt
+
+        run, _, approval = self._create_pending_approval()
+        run_id = UUID(run["id"])
+        plan_id = UUID(approval["snapshot"]["plan_id"])
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        arxiv, pmc = Mock(), Mock()
+        sources = {"arxiv": arxiv, "europe_pmc": pmc}
+        pair = SearchPair("europe_pmc", "Review this plan?")
+        kwargs = dict(caller_id=self.caller_id, run_id=run_id, iteration=2)
+        def session():
+            return Session(self.connection, join_transaction_mode="create_savepoint")
+
+        def overlap(query):
+            with session() as db:
+                self.assertEqual(service.reap_interrupted(db, plan_id=plan_id, **kwargs), 0)
+            with session() as db:
+                self.assertEqual(service.get_search_progress(db, plan_id=plan_id, **kwargs).in_flight, {pair})
+            with session() as db:
+                with self.assertRaises(service.SearchBusyConflict):
+                    service.execute_search(db, sources=sources, only=None, **kwargs)
+            return []
+
+        # Make the competing unfiltered request reach the same pair first.
+        pmc.search.side_effect = overlap
+        with session() as db:
+            attempts = service.execute_search(db, sources=sources, only=frozenset({pair}), **kwargs)
+        self.assertEqual([(item.attempt_no, item.status, item.result_count) for item in attempts], [(1, "succeeded", 0)])
+        pmc.search.assert_called_once_with(pair.query)
+        arxiv.search.assert_not_called()
+
+        retry = SearchPair("arxiv", pair.query)
+        with session() as db, db.begin():
+            expired = repository.insert_attempt(db, plan_id=plan_id, iteration=2, source=retry.source, query=retry.query)
+            db.execute(update(SearchAttempt).where(SearchAttempt.id == expired.id).values(
+                started_at=func.clock_timestamp() - timedelta(hours=1),
+            ))
+        with session() as db:
+            self.assertEqual(service.reap_interrupted(db, plan_id=plan_id, **kwargs), 1)
+
+        arxiv.search.side_effect = SearchProviderError("bad_request")
+        with session() as db:
+            result = service.execute_search(db, sources=sources, only=frozenset({pair, retry}), **kwargs)
+        self.assertEqual([(item.attempt_no, item.error_code) for item in result], [(2, "bad_request")])
+        with session() as db:
+            progress = service.get_search_progress(db, plan_id=plan_id, **kwargs)
+        self.assertEqual(progress.exhausted, {retry})
+        self.assertEqual(progress.succeeded, {pair})
+        self.assertFalse(progress.pending)
+        with session() as db:
+            facts = repository.attempt_facts(db, plan_id=plan_id, iteration=2)
+        self.assertEqual([fact.error_code for fact in facts if fact.source == retry.source], ["interrupted", "bad_request"])
+
+    def test_search_resolves_preprint_doi_and_rejects_split_identity(self):
+        from app.module_search.domain import IdentityConflict
+        from app.module_search.repository import _resolve_paper
+
+        with Session(self.connection, join_transaction_mode="create_savepoint") as db:
+            arxiv_id = f"2612.{uuid4().int % 100000:05d}"
+            doi = f"10.48550/arxiv.{arxiv_id}"
+            arxiv = SearchHit(
+                None, f"Preprint fixture {arxiv_id}", ("Ana Smith",),
+                doi=f"https://doi.org/{doi.upper()}", arxiv_id=f"{arxiv_id}v2",
+            )
+            paper = _resolve_paper(db, arxiv)
+            pmc = SearchHit(None, "PMC preprint fixture", (), doi=doi,
+                            source_record_id=uuid4().hex, source_collection="PPR")
+            self.assertEqual(_resolve_paper(db, pmc).id, paper.id)
+
+            pmid = str(100000000 + uuid4().int % 900000000)
+            other = _resolve_paper(db, SearchHit(pmid, "Different paper", ()))
+            self.assertNotEqual(other.id, paper.id)
+            with self.assertRaisesRegex(IdentityConflict, "different stored papers"):
+                _resolve_paper(db, SearchHit(pmid, "Conflicting result", (), doi=doi))
+            self.assertEqual(paper.pmids, [])
+            self.assertIsNone(other.normalized_doi)
+
+            metadata = SearchHit(None, arxiv.title, arxiv.authors)
+            self.assertEqual(_resolve_paper(db, metadata).id, paper.id)
 
     def test_screening_agent_validates_membership_and_rejects_a_stale_proposal(self):
         from app.module_screening import service
