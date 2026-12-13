@@ -1,8 +1,11 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from logging import getLogger
+from typing import Literal
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.module_Approval.domain import ApprovalConflict
@@ -14,10 +17,16 @@ from app.module_search import service as search
 from app.shared.llm import LLMResult
 
 from . import repository
-from .agent import CriterionRef, FixedScreeningAgent, ScreeningAgent, ScreeningContext, ScreeningProposal
-from .domain import CandidateNotFound, Decision, ScreeningConflict, StaleContext, approved_criteria
+from .agent import CriterionRef, FixedScreeningAgent, ScreeningAgent, ScreeningContext, ScreeningProposal, validate_screening
+from .domain import (
+    CandidateNotFound, Decision, DecisionMarker, ScreeningConflict, StaleContext,
+    StaleRunOrPlan, StaleScreeningContext, approved_criteria,
+)
 from .models import ScreeningDecision
 from .schemas import AgentDecisionResponse, CriteriaResponse, DecisionCreate, DecisionResponse
+
+
+logger = getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -25,7 +34,8 @@ class _ScreeningSnapshot:
     run_version: int
     plan_id: UUID
     plan_version: int
-    latest_decision_id: UUID | None
+    latest_decision_version: int | None
+    latest_decision_source: str | None
     context: ScreeningContext
 
 
@@ -51,7 +61,7 @@ def record_decision(
         run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
         candidate_plan_id = _candidate_plan_id(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
         plan = _screening_plan(db, run, candidate_plan_id)
-        row = _record(db, caller_id=caller_id, candidate_id=candidate_id, request=request,
+        row = _insert_decision(db, caller_id=caller_id, candidate_id=candidate_id, request=request,
                       criteria=approved_criteria(plan.criteria))
         return DecisionResponse.model_validate(row)
 
@@ -65,7 +75,7 @@ def _screening_plan(db: Session, run: Run, candidate_plan_id: UUID) -> PlanRespo
     return plan
 
 
-def _record(
+def _insert_decision(
     db: Session, *, caller_id: UUID, candidate_id: UUID, request: DecisionCreate | ScreeningProposal,
     criteria: dict[str, str], source: str = "manual", prompt_version: str | None = None,
     model: str | None = None,
@@ -82,20 +92,123 @@ def _record(
 def _agent_snapshot(db: Session, caller_id: UUID, run_id: UUID, candidate_id: UUID) -> _ScreeningSnapshot:
     # Dùng cùng khóa run khi đọc và ghi để lấy context và marker nhất quán.
     run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
-    candidate = search.get_candidate(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
+    candidate = search.get_candidate_text(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
     if candidate is None:
         raise CandidateNotFound("Candidate not found.")
     plan = _screening_plan(db, run, candidate.plan_id)
     latest = repository.get_latest_decision(db, candidate_id=candidate_id)
     return _ScreeningSnapshot(
         run_version=run.state_version, plan_id=plan.id, plan_version=plan.version,
-        latest_decision_id=latest.id if latest else None,
+        latest_decision_version=latest.version if latest else None,
+        latest_decision_source=latest.source if latest else None,
         context=ScreeningContext(
-            candidate_id=candidate_id, title=candidate.paper.title,
-            abstract=None,
+            candidate_id=candidate_id, title=candidate.title,
+            abstract=candidate.abstract,
             criteria=[CriterionRef(id=key, text=text) for key, text in approved_criteria(plan.criteria).items()],
         ),
     )
+
+
+def _marker(snapshot: _ScreeningSnapshot) -> DecisionMarker:
+    return DecisionMarker(
+        candidate_id=snapshot.context.candidate_id, run_version=snapshot.run_version,
+        plan_id=snapshot.plan_id, plan_version=snapshot.plan_version,
+        latest_decision_version=snapshot.latest_decision_version,
+    )
+
+
+def _approved_screening_plan(
+    db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID | None,
+) -> PlanResponse:
+    run = runs.get_run(db, caller_id=caller_id, run_id=run_id)
+    plan = get_approved_plan(db, run=run)
+    if run.status != RunStatus.SEARCHING or (plan_id is not None and plan.id != plan_id):
+        raise StaleRunOrPlan("The requested plan is no longer active for Screening.")
+    return plan
+
+
+def list_undecided(
+    db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID | None = None,
+) -> list[UUID]:
+    with db.begin():
+        plan = _approved_screening_plan(db, caller_id=caller_id, run_id=run_id, plan_id=plan_id)
+        return repository.list_undecided(db, plan_id=plan.id)
+
+
+def count_undecided(
+    db: Session, *, caller_id: UUID, run_id: UUID, plan_id: UUID | None = None,
+) -> int:
+    with db.begin():
+        plan = _approved_screening_plan(db, caller_id=caller_id, run_id=run_id, plan_id=plan_id)
+        return repository.count_undecided(db, plan_id=plan.id)
+
+
+def build_agent_context(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+) -> tuple[ScreeningContext, DecisionMarker]:
+    with db.begin():
+        snapshot = _agent_snapshot(db, caller_id, run_id, candidate_id)
+        return snapshot.context, _marker(snapshot)
+
+
+def record_agent_decision(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+    marker: DecisionMarker, proposal: ScreeningProposal, source: Literal["agent", "rule"] = "agent",
+    prompt_version: str | None = None, model: str | None = None, latency_ms: int | None = None,
+) -> AgentDecisionResponse:
+    try:
+        with db.begin():
+            try:
+                current = _agent_snapshot(db, caller_id, run_id, candidate_id)
+            except (CandidateNotFound, ApprovalConflict, ScreeningConflict) as error:
+                raise StaleRunOrPlan("The run or approved plan changed during Screening.") from error
+            current_marker = _marker(current)
+            if (
+                current_marker.candidate_id != marker.candidate_id
+                or current_marker.run_version != marker.run_version
+                or current_marker.plan_id != marker.plan_id
+                or current_marker.plan_version != marker.plan_version
+            ):
+                raise StaleRunOrPlan("The run or approved plan changed during Screening.")
+            if (
+                current_marker.latest_decision_version != marker.latest_decision_version
+                or current.latest_decision_source == "manual"
+            ):
+                raise StaleScreeningContext("The candidate already has a newer or manual decision.")
+
+            validate_screening(proposal, current.context)
+            if source == "rule":
+                if (
+                    current.context.abstract or proposal.decision != "uncertain"
+                    or proposal.criterion_ids or proposal.reason != "abstract_missing"
+                    or prompt_version is not None or model is not None
+                ):
+                    raise ScreeningConflict("Invalid missing-abstract decision.")
+            elif source != "agent" or not prompt_version or not model:
+                raise ScreeningConflict("Agent decisions require model and prompt provenance.")
+
+            row = _insert_decision(
+                db, caller_id=caller_id, candidate_id=candidate_id, request=proposal,
+                criteria={item.id: item.text for item in current.context.criteria},
+                source=source, prompt_version=prompt_version, model=model,
+            )
+            response = AgentDecisionResponse.model_validate(row)
+    except IntegrityError as error:
+        diagnostic = getattr(error.orig, "diag", None)
+        if (
+            getattr(error.orig, "sqlstate", None) == "23505"
+            and getattr(diagnostic, "constraint_name", None) == "screening_decisions_candidate_id_version_key"
+        ):
+            raise StaleScreeningContext("A decision version was assigned concurrently.") from error
+        raise
+
+    if latency_ms is not None:
+        logger.info(
+            "Screening decision recorded run_id=%s candidate_id=%s latency_ms=%d",
+            run_id, candidate_id, latency_ms,
+        )
+    return response
+
 
 
 def _read_agent_snapshot(
@@ -116,7 +229,7 @@ def _record_agent_proposal(
             raise StaleContext("Screening context changed while the agent was running.") from error
         if current != snapshot:
             raise StaleContext("Screening context changed while the agent was running.")
-        row = _record(
+        row = _insert_decision(
             db, caller_id=caller_id, candidate_id=candidate_id, request=result.output,
             criteria={item.id: item.text for item in current.context.criteria},
             source="agent", prompt_version=prompt_version, model=result.model,

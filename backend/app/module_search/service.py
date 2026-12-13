@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -184,3 +185,22 @@ def get_candidate(
     plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
     candidate = repository.find_candidate(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])
     return CandidateResponse.model_validate(candidate) if candidate is not None else None
+
+
+@dataclass(frozen=True)
+class CandidateText:
+    candidate_id: UUID
+    plan_id: UUID
+    title: str
+    abstract: str | None
+
+
+def get_candidate_text(
+    db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+) -> CandidateText | None:
+    """Read text for a run-owned candidate within the caller's transaction."""
+    plans = planning.list_plans(db, caller_id=caller_id, run_id=run_id)
+    row = repository.find_candidate(db, candidate_id=candidate_id, plan_ids=[plan.id for plan in plans])
+    if row is None:
+        return None
+    return CandidateText(row.id, row.plan_id, row.paper.title, row.paper.abstract)

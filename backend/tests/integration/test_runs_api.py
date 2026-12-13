@@ -418,6 +418,122 @@ class RunsApiTest(TestCase):
             metadata = SearchHit(None, arxiv.title, arxiv.authors)
             self.assertEqual(_resolve_paper(db, metadata).id, paper.id)
 
+    def test_screening_context_and_decisions_use_current_plan_and_marker(self):
+        from app.module_screening import service
+        from app.module_screening.agent import FixedScreeningAgent, ScreeningProposal
+        from app.module_screening.domain import StaleRunOrPlan, StaleScreeningContext
+        from app.module_screening.models import ScreeningDecision
+        from app.module_search.service import get_candidate_text
+
+        run, _, approval = self._create_pending_approval()
+        run_id = UUID(run["id"])
+        plan_id = UUID(approval["snapshot"]["plan_id"])
+        pmc = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        pmc.search.return_value = [
+            SearchHit("52345", "With abstract", (), abstract="First summary."),
+            SearchHit("52346", "Without abstract", ()),
+            SearchHit("52347", "Manual decision", (), abstract="Third summary."),
+            SearchHit("52348", "Cancelled run", (), abstract="Fourth summary."),
+        ]
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = []
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        base = f"/api/v1/runs/{run_id}"
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        rows = self.client.get(f"{base}/search/candidates").json()
+        ids = {row["paper"]["title"]: UUID(row["id"]) for row in rows}
+        kwargs = dict(caller_id=self.caller_id, run_id=run_id)
+
+        def session():
+            return Session(self.connection, join_transaction_mode="create_savepoint")
+
+        def context_for(candidate_id):
+            with session() as db:
+                return service.build_agent_context(db, candidate_id=candidate_id, **kwargs)
+
+        def store(candidate_id, marker, proposal, **provenance):
+            with session() as db:
+                return service.record_agent_decision(
+                    db, candidate_id=candidate_id, marker=marker, proposal=proposal, **kwargs, **provenance,
+                )
+
+        with session() as db:
+            self.assertEqual(service.count_undecided(db, plan_id=plan_id, **kwargs), 4)
+        with session() as db:
+            self.assertEqual(set(service.list_undecided(db, plan_id=plan_id, **kwargs)), set(ids.values()))
+        with session() as db:
+            with self.assertRaises(service.runs.RunNotFound):
+                get_candidate_text(db, caller_id=uuid4(), run_id=run_id, candidate_id=ids["With abstract"])
+        with session() as db:
+            with self.assertRaises(StaleRunOrPlan):
+                service.list_undecided(db, plan_id=uuid4(), **kwargs)
+
+        fixed = FixedScreeningAgent()
+        candidate = ids["With abstract"]
+        ctx, marker = context_for(candidate)
+        self.assertEqual(ctx.abstract, "First summary.")
+        criteria = self.client.get(f"{base}/screening/criteria").json()["criteria"]
+        self.assertEqual({criterion.id: criterion.text for criterion in ctx.criteria}, criteria)
+        result = asyncio.run(fixed.propose(ctx))
+        provenance = dict(prompt_version=fixed.prompt_version, model=result.model, latency_ms=result.latency_ms)
+        agent = store(candidate, marker, result.output, **provenance)
+        self.assertEqual((agent.version, agent.source, agent.actor_id), (1, "agent", self.caller_id))
+        with self.assertRaises(StaleScreeningContext):
+            store(candidate, marker, result.output, **provenance)
+
+        _, agent_marker = context_for(candidate)
+
+        def insert_duplicate(db, **values):
+            db.add(ScreeningDecision(version=agent.version, **values))
+            db.flush()
+
+        with patch.object(service.repository, "insert_decision", side_effect=insert_duplicate):
+            with self.assertRaises(StaleScreeningContext):
+                store(candidate, agent_marker, result.output, **provenance)
+
+        missing = ids["Without abstract"]
+        missing_ctx, missing_marker = context_for(missing)
+        self.assertIsNone(missing_ctx.abstract)
+        rule = store(
+            missing, missing_marker, ScreeningProposal(decision="uncertain", reason="abstract_missing"),
+            source="rule",
+        )
+        self.assertEqual((rule.source, rule.reason, rule.criterion_ids), ("rule", "abstract_missing", []))
+        with session() as db:
+            stored = db.get_one(ScreeningDecision, rule.id)
+            self.assertIsNone(stored.prompt_version)
+            self.assertIsNone(stored.model)
+
+        manual = ids["Manual decision"]
+        manual_ctx, manual_marker = context_for(manual)
+        response = self.client.post(
+            f"{base}/screening/candidates/{manual}/decisions",
+            json={"decision": "exclude", "criterion_ids": [manual_ctx.criteria[0].id], "reason": "Human review"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        with self.assertRaises(StaleScreeningContext):
+            store(manual, manual_marker, result.output, **provenance)
+        _, fresh_manual_marker = context_for(manual)
+        with self.assertRaises(StaleScreeningContext):
+            store(manual, fresh_manual_marker, result.output, **provenance)
+        self.assertEqual(len(self.client.get(f"{base}/screening/candidates/{manual}/decisions").json()), 1)
+
+        cancelled = ids["Cancelled run"]
+        _, cancelled_marker = context_for(cancelled)
+        with session() as db:
+            self.assertEqual(service.count_undecided(db, plan_id=plan_id, **kwargs), 1)
+        with session() as db, db.begin():
+            row = db.get_one(ResearchRun, run_id)
+            row.status = "cancelled"
+            row.state_version += 1
+        with self.assertRaises(StaleRunOrPlan):
+            store(cancelled, cancelled_marker, result.output, **provenance)
+        self.assertEqual(self.client.get(f"{base}/screening/candidates/{cancelled}/decisions").json(), [])
+
     def test_screening_agent_validates_membership_and_rejects_a_stale_proposal(self):
         from app.module_screening import service
         from app.module_screening.agent import PROMPT_VERSION, ScreeningAgent

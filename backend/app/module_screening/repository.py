@@ -3,6 +3,8 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.module_search.models import RunCandidate
+
 from .models import ScreeningDecision
 
 
@@ -38,3 +40,16 @@ def get_latest_decision(db: Session, *, candidate_id: UUID) -> ScreeningDecision
         select(ScreeningDecision).where(ScreeningDecision.candidate_id == candidate_id)
         .order_by(ScreeningDecision.version.desc()).limit(1)
     )
+
+
+def _undecided_candidates(plan_id: UUID):
+    decision = select(ScreeningDecision.id).where(ScreeningDecision.candidate_id == RunCandidate.id)
+    return select(RunCandidate.id).where(RunCandidate.plan_id == plan_id, ~decision.exists())
+
+
+def list_undecided(db: Session, *, plan_id: UUID) -> list[UUID]:
+    return list(db.scalars(_undecided_candidates(plan_id).order_by(RunCandidate.first_seen_at, RunCandidate.id)))
+
+
+def count_undecided(db: Session, *, plan_id: UUID) -> int:
+    return db.scalar(select(func.count()).select_from(_undecided_candidates(plan_id).subquery())) or 0

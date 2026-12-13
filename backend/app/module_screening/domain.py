@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from enum import Enum
+from uuid import UUID
 
 
 class Decision(str, Enum):
@@ -13,6 +15,23 @@ class ScreeningConflict(ValueError):
 
 class StaleContext(ScreeningConflict):
     """The screening state changed while the agent was preparing a proposal."""
+
+
+class StaleScreeningContext(StaleContext):
+    """A candidate's decision changed after the agent read it."""
+
+
+class StaleRunOrPlan(StaleContext):
+    """The run or approved plan changed during screening."""
+
+
+@dataclass(frozen=True)
+class DecisionMarker:
+    candidate_id: UUID
+    run_version: int
+    plan_id: UUID
+    plan_version: int
+    latest_decision_version: int | None
 
 
 class CandidateNotFound(LookupError):
