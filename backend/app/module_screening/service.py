@@ -14,8 +14,8 @@ from app.module_search import service as search
 from app.shared.llm import LLMResult
 
 from . import repository
-from .agent import PROMPT_VERSION, ScreeningAgent, ScreeningContext, ScreeningProposal
-from .domain import CandidateNotFound, ScreeningConflict, StaleContext, approved_criteria
+from .agent import CriterionRef, FixedScreeningAgent, ScreeningAgent, ScreeningContext, ScreeningProposal
+from .domain import CandidateNotFound, Decision, ScreeningConflict, StaleContext, approved_criteria
 from .models import ScreeningDecision
 from .schemas import AgentDecisionResponse, CriteriaResponse, DecisionCreate, DecisionResponse
 
@@ -66,14 +66,14 @@ def _screening_plan(db: Session, run: Run, candidate_plan_id: UUID) -> PlanRespo
 
 
 def _record(
-    db: Session, *, caller_id: UUID, candidate_id: UUID, request: DecisionCreate,
+    db: Session, *, caller_id: UUID, candidate_id: UUID, request: DecisionCreate | ScreeningProposal,
     criteria: dict[str, str], source: str = "manual", prompt_version: str | None = None,
     model: str | None = None,
 ) -> ScreeningDecision:
     if any(criterion_id not in criteria for criterion_id in request.criterion_ids):
         raise ScreeningConflict("All criterion IDs must belong to the current approved plan.")
     return repository.insert_decision(
-        db, candidate_id=candidate_id, decision=request.decision.value,
+        db, candidate_id=candidate_id, decision=Decision(request.decision).value,
         criterion_ids=list(dict.fromkeys(request.criterion_ids)), reason=request.reason,
         actor_id=caller_id, source=source, prompt_version=prompt_version, model=model,
     )
@@ -92,7 +92,8 @@ def _agent_snapshot(db: Session, caller_id: UUID, run_id: UUID, candidate_id: UU
         latest_decision_id=latest.id if latest else None,
         context=ScreeningContext(
             candidate_id=candidate_id, title=candidate.paper.title,
-            published_year=candidate.paper.published_year, criteria=approved_criteria(plan.criteria),
+            abstract=None,
+            criteria=[CriterionRef(id=key, text=text) for key, text in approved_criteria(plan.criteria).items()],
         ),
     )
 
@@ -106,7 +107,7 @@ def _read_agent_snapshot(
 
 def _record_agent_proposal(
     session_factory: Callable[[], Session], caller_id: UUID, run_id: UUID, candidate_id: UUID,
-    snapshot: _ScreeningSnapshot, result: LLMResult[ScreeningProposal],
+    snapshot: _ScreeningSnapshot, result: LLMResult[ScreeningProposal], prompt_version: str,
 ) -> AgentDecisionResponse:
     with session_factory() as db, db.begin():
         try:
@@ -117,20 +118,21 @@ def _record_agent_proposal(
             raise StaleContext("Screening context changed while the agent was running.")
         row = _record(
             db, caller_id=caller_id, candidate_id=candidate_id, request=result.output,
-            criteria=current.context.criteria, source="agent", prompt_version=PROMPT_VERSION, model=result.model,
+            criteria={item.id: item.text for item in current.context.criteria},
+            source="agent", prompt_version=prompt_version, model=result.model,
         )
         return AgentDecisionResponse.model_validate(row)
 
 
 async def screen_candidate(
-    session_factory: Callable[[], Session], *, agent: ScreeningAgent, caller_id: UUID,
+    session_factory: Callable[[], Session], *, agent: ScreeningAgent | FixedScreeningAgent, caller_id: UUID,
     run_id: UUID, candidate_id: UUID,
 ) -> AgentDecisionResponse:
     """Build context, await the agent without a DB session, and commit only if still current."""
     snapshot = await asyncio.to_thread(_read_agent_snapshot, session_factory, caller_id, run_id, candidate_id)
     result = await agent.propose(snapshot.context.model_copy(deep=True))
     return await asyncio.to_thread(
-        _record_agent_proposal, session_factory, caller_id, run_id, candidate_id, snapshot, result,
+        _record_agent_proposal, session_factory, caller_id, run_id, candidate_id, snapshot, result, agent.prompt_version,
     )
 
 

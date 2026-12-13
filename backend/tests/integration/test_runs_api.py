@@ -460,8 +460,8 @@ class RunsApiTest(TestCase):
                 test.assertEqual(active_sessions, [])
                 test.assertEqual(request.prompt_version, PROMPT_VERSION)
                 context = json.loads(request.data)
-                test.assertEqual(context["candidate_id"], candidate["id"])
-                test.assertIn("inclusion:1", context["criteria"])
+                test.assertNotIn("candidate_id", context)
+                test.assertIn("inclusion:1", {item["id"] for item in context["criteria"]})
                 return LLMResult(output_type.model_validate({
                     "decision": "uncertain", "criterion_ids": [self.criterion_id],
                     "reason": "Title alone is insufficient.",

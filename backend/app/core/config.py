@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     log_level: Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"] = "INFO"
     env: Literal["dev", "prod"] = "dev"
     log_json: bool = False
+    screening_agent: Literal["fixed", "llm"] = "fixed"
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
 
