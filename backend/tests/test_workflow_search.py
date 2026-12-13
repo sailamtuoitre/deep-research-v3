@@ -41,8 +41,8 @@ class FakeSteps:
         self.calls.append("search")
         return self.status
 
-    async def screen_all(self, run_id, plan, iteration, *, actor_id):
-        assert plan == self.plan_ref and iteration == 1
+    async def screen_all(self, run_id, plan, *, actor_id):
+        assert plan == self.plan_ref
         self.calls.append("screening")
         return self.screening_status
 
@@ -94,3 +94,11 @@ def test_workflow_routes_screening_results(status):
     assert steps.calls == ["screening"]
     assert result["screening_status"] == status
     assert result.get("stop_reason") == (None if status == "completed" else f"screening_{status}")
+
+
+@pytest.mark.parametrize(("undecided", "entry"), [(0, "reading"), (1, "screening")])
+def test_resume_routes_from_search_progress(undecided, entry):
+    assert derive_entry(
+        RunStatus.SEARCHING, has_plan=True, a1_outcome=GateOutcome.APPROVED,
+        search_status=SearchStatus.COMPLETED, undecided_candidates=undecided,
+    ) == entry

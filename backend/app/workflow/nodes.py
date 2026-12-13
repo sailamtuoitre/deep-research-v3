@@ -31,7 +31,7 @@ class Steps(Protocol):
     ) -> str: ...
 
     async def screen_all(
-        self, run_id: UUID, plan: PlanRef, iteration: int, *, actor_id: UUID,
+        self, run_id: UUID, plan: PlanRef, *, actor_id: UUID,
     ) -> str: ...
 
 
@@ -61,15 +61,15 @@ def build_nodes(steps: Steps, *, actor_id: UUID) -> dict:
 
     async def screening(state: WorkflowState) -> dict:
         plan = PlanRef(state["plan_id"], state["plan_version"])
-        status = await steps.screen_all(state["run_id"], plan, state["iteration"], actor_id=actor_id)
+        status = await steps.screen_all(state["run_id"], plan, actor_id=actor_id)
         return {"stage": RunStage.SCREENING, "screening_status": status}
 
     async def stop(state: WorkflowState) -> dict:
         search_status = state.get("search_status")
         gate = state.get("approval_outcome")
-        if search_status in ("failed", "blocked", "busy"):
+        if search_status in ("failed", "blocked", "busy", "over_budget"):
             reason = f"search_{search_status}"
-        elif state.get("screening_status") in ("failed", "blocked", "over_budget"):
+        elif state.get("screening_status") in ("failed", "blocked", "busy", "over_budget"):
             reason = f"screening_{state['screening_status']}"
         elif gate is not None and gate not in (GateOutcome.APPROVED, GateOutcome.PENDING):
             reason = f"gate_{gate}"

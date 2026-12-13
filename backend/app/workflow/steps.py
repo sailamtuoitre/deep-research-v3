@@ -96,12 +96,6 @@ class ServiceSteps:
                             undecided_candidates = await run_in_threadpool(
                                 self._in_session, screening_service.count_undecided, **kwargs,
                             )
-                            if undecided_candidates == 0:
-                                total = await run_in_threadpool(
-                                    self._in_session, screening_service.count_plan_candidates, **kwargs,
-                                )
-                                if total > self._settings.screening_max_candidates:
-                                    undecided_candidates = None
                         except (ApprovalConflict, ScreeningConflict):
                             undecided_candidates = None
 
@@ -218,7 +212,7 @@ class ServiceSteps:
                 return
 
     async def screen_all(
-        self, run_id: UUID, plan: PlanRef, iteration: int, *, actor_id: UUID,
+        self, run_id: UUID, plan: PlanRef, iteration: int = 1, *, actor_id: UUID,
     ) -> str:
         kwargs = dict(run_id=run_id, caller_id=actor_id, plan_id=plan.id)
         try:

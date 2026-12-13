@@ -13,7 +13,7 @@ ENTRY_NODES = {
     "search": "search",
     "stop": "stop",
     "screening": "screening",
-    "reading": END,  # TODO: connect Reading when its node is implemented.
+    "reading": END,  # TODO(Reading): replace END with the Reading node.
 }
 
 
