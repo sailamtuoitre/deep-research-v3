@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import PostgresDsn
+from pydantic import PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Tìm backend/.env dựa trên vị trí file, kể cả khi chạy từ thư mục gốc.
@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     log_level: Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"] = "INFO"
     env: Literal["dev", "prod"] = "dev"
     log_json: bool = False
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-120b"
 
 
 @lru_cache(maxsize=1)

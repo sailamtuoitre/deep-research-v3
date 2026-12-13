@@ -13,6 +13,11 @@ class ScreeningDecision(Base):
     __table_args__ = (
         UniqueConstraint("candidate_id", "version"),
         CheckConstraint("decision IN ('include', 'exclude', 'uncertain')", name="ck_screening_decision"),
+        CheckConstraint(
+            "(source = 'manual' AND prompt_version IS NULL AND model IS NULL) OR "
+            "(source = 'agent' AND prompt_version IS NOT NULL AND model IS NOT NULL)",
+            name="ck_screening_decision_provenance",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -22,4 +27,7 @@ class ScreeningDecision(Base):
     criterion_ids: Mapped[list[str]] = mapped_column(JSONB)
     reason: Mapped[str] = mapped_column(Text)
     actor_id: Mapped[UUID]
+    source: Mapped[str] = mapped_column(Text, server_default="manual")
+    prompt_version: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

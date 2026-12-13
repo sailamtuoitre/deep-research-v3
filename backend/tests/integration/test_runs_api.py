@@ -1,9 +1,12 @@
+import asyncio
+import json
 from datetime import datetime
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,6 +16,25 @@ from app.main import app
 from app.module_runs.models import ResearchRun, RunEvent
 from app.module_runs.router import get_caller_id
 from app.module_search.domain import SearchHit, SearchProviderError
+from app.shared.llm import LLMResult
+
+
+class DefaultPlanningLLM:
+    async def generate(self, request, output_type):
+        context = json.loads(request.data)
+        question = context["question"]
+        proposal = output_type.model_validate({
+            "subquestions": [question],
+            "criteria": {
+                "objective": f"Find evidence for: {question}",
+                "scope": "Studies relevant to the research question",
+                "inclusion": ["Reports relevant methods and results"],
+            },
+            "queries": [question],
+            "sources": context["supported_sources"],
+        })
+        return LLMResult(proposal, "test", 0)
+
 
 
 class RunsApiTest(TestCase):
@@ -32,6 +54,9 @@ class RunsApiTest(TestCase):
 
         app.dependency_overrides[get_db] = test_db
         app.dependency_overrides[get_caller_id] = lambda: self.caller_id
+        settings = get_settings().model_copy(update={"groq_api_key": SecretStr("test")})
+        self.enterContext(patch("app.main.get_settings", return_value=settings))
+        self.enterContext(patch("app.main.GroqLLM", return_value=DefaultPlanningLLM()))
         self.client = self.enterContext(TestClient(app))
 
     def _create_pending_approval(self):
@@ -108,6 +133,94 @@ class RunsApiTest(TestCase):
         )
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
+
+    def test_screening_agent_validates_membership_and_rejects_a_stale_proposal(self):
+        from app.module_screening import service
+        from app.module_screening.agent import PROMPT_VERSION, ScreeningAgent
+        from app.module_screening.domain import StaleContext
+        from app.module_screening.models import ScreeningDecision
+        from app.shared.llm import LLMResult, ProposalRejected
+
+        run, _, approval = self._create_pending_approval()
+        response = self.client.post(
+            f"/api/v1/approvals/{approval['id']}/decision",
+            json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        base = f"/api/v1/runs/{run['id']}"
+        source = self.enterContext(patch("app.module_search.router.EuropePmcSource")).return_value
+        source.search.return_value = [SearchHit("111", "Example article", [])]
+        arxiv = self.enterContext(patch("app.module_search.router.ArxivSource")).return_value
+        arxiv.search.return_value = []
+        self.assertEqual(self.client.post(f"{base}/search").status_code, 201)
+        candidate, = self.client.get(f"{base}/search/candidates").json()
+        url = f"{base}/screening/candidates/{candidate['id']}/decisions"
+        manual = {"decision": "exclude", "criterion_ids": ["inclusion:1"], "reason": "Human review"}
+
+        active_sessions = []
+        test = self
+
+        class TrackedSession(Session):
+            def __enter__(self):
+                active_sessions.append(self)
+                return super().__enter__()
+
+            def __exit__(self, *args):
+                try:
+                    return super().__exit__(*args)
+                finally:
+                    active_sessions.remove(self)
+
+        class FakeLLM:
+            async def generate(self, request, output_type):
+                test.assertEqual(active_sessions, [])
+                test.assertEqual(request.prompt_version, PROMPT_VERSION)
+                context = json.loads(request.data)
+                test.assertEqual(context["candidate_id"], candidate["id"])
+                test.assertIn("inclusion:1", context["criteria"])
+                return LLMResult(output_type.model_validate({
+                    "decision": "uncertain", "criterion_ids": [self.criterion_id],
+                    "reason": "Title alone is insufficient.",
+                }), "fake", 0)
+
+        fake = FakeLLM()
+        fake.criterion_id = "inclusion:99"
+
+        def run_screening(llm):
+            return asyncio.run(service.screen_candidate(
+                lambda: TrackedSession(self.connection, join_transaction_mode="create_savepoint"),
+                agent=ScreeningAgent(llm), caller_id=self.caller_id,
+                run_id=UUID(run["id"]), candidate_id=UUID(candidate["id"]),
+            ))
+
+        with self.assertRaises(ProposalRejected):
+            run_screening(fake)
+        self.assertEqual(self.client.get(url).json(), [])
+
+        fake.criterion_id = "inclusion:1"
+        accepted = run_screening(fake)
+        self.assertEqual((accepted.source, accepted.prompt_version, accepted.model),
+                         ("agent", PROMPT_VERSION, "fake"))
+        with Session(self.connection) as db:
+            row = db.get_one(ScreeningDecision, accepted.id)
+            self.assertEqual((row.source, row.prompt_version, row.model), ("agent", PROMPT_VERSION, "fake"))
+
+        class ManualEditDuringGeneration(FakeLLM):
+            criterion_id = "inclusion:1"
+
+            async def generate(self, request, output_type):
+                result = await super().generate(request, output_type)
+                response = test.client.post(url, json=manual)
+                test.assertEqual(response.status_code, 201, response.text)
+                return result
+
+        with self.assertRaises(StaleContext):
+            run_screening(ManualEditDuringGeneration())
+        history = self.client.get(url).json()
+        self.assertEqual([row["decision"] for row in history], ["uncertain", "exclude"])
+        with Session(self.connection) as db:
+            row = db.get_one(ScreeningDecision, UUID(history[-1]["id"]))
+            self.assertEqual((row.source, row.prompt_version, row.model), ("manual", None, None))
 
     def test_screening_uses_approved_criteria_and_persists_decision_history(self):
         from app.module_screening.models import ScreeningDecision
@@ -852,6 +965,92 @@ class RunsApiTest(TestCase):
             )
             self.assertEqual(events[-1].actor_id, self.caller_id)
             self.assertEqual(events[-1].payload, {"plan_version": 1})
+
+    def test_plan_agent_persists_proposal_for_a1_and_reuses_saved_plan(self):
+        calls = []
+        proposal = {
+            "subquestions": ["How does caching affect API latency?"],
+            "criteria": {
+                "objective": "Compare latency with and without caching",
+                "scope": "API performance studies",
+                "inclusion": ["Reports API latency"],
+                "exclusion": ["Does not report measurements"],
+            },
+            "queries": [" API caching latency "],
+            "sources": ["arxiv"],
+        }
+
+        class FakeLLM:
+            async def generate(self, request, output_type):
+                calls.append(json.loads(request.data))
+                return LLMResult(output_type.model_validate(proposal), "test", 0)
+
+        question = "How does caching affect latency?"
+        run = self.client.post("/api/v1/runs", json={"question": question}).json()
+        run_url = f"/api/v1/runs/{run['id']}"
+        with patch.object(app.state, "llm", FakeLLM()):
+            created = self.client.post(f"{run_url}/plans")
+            repeated = self.client.post(f"{run_url}/plans")
+
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        plan = created.json()
+        self.assertEqual(repeated.json(), plan)
+        self.assertEqual(self.client.get(f"{run_url}/plans").json(), [plan])
+        self.assertEqual(plan["queries"], ["API caching latency"])
+        self.assertEqual(plan["sources"], ["arxiv"])
+        self.assertEqual(plan["criteria"], proposal["criteria"])
+        self.assertEqual(plan["subquestions"], proposal["subquestions"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["question"], question)
+        self.assertIn("arxiv", calls[0]["supported_sources"])
+        self.assertEqual(self.client.get(run_url).json()["status"], "pending_a1")
+        approval = self.client.post(f"{run_url}/approvals")
+        self.assertEqual(approval.status_code, 201, approval.text)
+
+    def test_plan_api_requires_llm_for_new_plan_but_returns_existing_plan(self):
+        first_run = self.client.post("/api/v1/runs", json={"question": "How does caching affect latency?"})
+        first_plan_url = f"/api/v1/runs/{first_run.json()['id']}/plans"
+        saved = self.client.post(first_plan_url)
+        self.assertEqual(saved.status_code, 201, saved.text)
+
+        second_run = self.client.post("/api/v1/runs", json={"question": "How do indexes affect latency?"}).json()
+        second_run_url = f"/api/v1/runs/{second_run['id']}"
+        with patch.object(app.state, "llm", None):
+            unavailable = self.client.post(f"{second_run_url}/plans")
+            self.assertEqual(unavailable.status_code, 503, unavailable.text)
+            self.assertEqual(unavailable.json(), {"detail": "planning_llm_unavailable"})
+            self.assertEqual(self.client.get(f"{second_run_url}/plans").json(), [])
+            self.assertEqual(self.client.get(second_run_url).json(), second_run)
+
+            existing = self.client.post(first_plan_url)
+            self.assertEqual(existing.status_code, 200, existing.text)
+            self.assertEqual(existing.json(), saved.json())
+
+    def test_plan_agent_rejects_unsupported_source_without_writing(self):
+        class FakeLLM:
+            async def generate(self, request, output_type):
+                proposal = output_type.model_validate({
+                    "subquestions": ["How does caching affect latency?"],
+                    "criteria": {
+                        "objective": "Measure latency",
+                        "scope": "API studies",
+                        "inclusion": ["Reports API latency"],
+                    },
+                    "queries": ["API caching latency"],
+                    "sources": ["unsupported"],
+                })
+                return LLMResult(proposal, "test", 0)
+
+        run = self.client.post("/api/v1/runs", json={"question": "How does caching affect latency?"}).json()
+        run_url = f"/api/v1/runs/{run['id']}"
+        with patch.object(app.state, "llm", FakeLLM()):
+            response = self.client.post(f"{run_url}/plans")
+
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json(), {"detail": "planning_proposal_rejected"})
+        self.assertEqual(self.client.get(f"{run_url}/plans").json(), [])
+        self.assertEqual(self.client.get(run_url).json(), run)
 
     def test_plan_api_hides_runs_from_other_owners(self):
         response = self.client.post("/api/v1/runs", json={"question": "Câu hỏi mẫu?"})

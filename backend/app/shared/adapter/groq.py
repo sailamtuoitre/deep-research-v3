@@ -1,0 +1,76 @@
+import asyncio
+import json
+from time import perf_counter
+
+import httpx
+
+from app.shared.llm import (
+    LLMProviderError,
+    LLMRequest,
+    LLMResult,
+    LLMSchemaError,
+    LLMTimeoutError,
+    T,
+)
+
+
+class GroqLLM:
+    """Gọi Groq Chat Completions qua HTTP client do backend quản lý."""
+
+    def __init__(self, client: httpx.AsyncClient, *, api_key: str, model: str) -> None:
+        self._client = client
+        self._api_key = api_key
+        self._model = model
+
+    async def generate(self, request: LLMRequest, output_type: type[T]) -> LLMResult[T]:
+        schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)
+        system = (
+            f"{request.system}\n\n"
+            f"Return a single JSON object that matches this JSON Schema:\n{schema}"
+        )
+        started = perf_counter()
+        try:
+            async with asyncio.timeout(request.timeout_s):
+                response = await self._client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json={
+                        "model": self._model,
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": request.data},
+                        ],
+                        "response_format": {"type": "json_object"},
+                        "max_completion_tokens": request.max_output_tokens,
+                    },
+                    timeout=request.timeout_s,
+                )
+            response.raise_for_status()
+        except (TimeoutError, httpx.TimeoutException):
+            raise LLMTimeoutError("Groq request timed out") from None
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status == 400:
+                try:
+                    code = error.response.json()["error"]["code"]
+                except (ValueError, KeyError, TypeError):
+                    code = None
+                if code == "json_validate_failed":
+                    raise LLMSchemaError("Groq could not generate valid JSON") from None
+            raise LLMProviderError(f"Groq returned HTTP {status}") from None
+        except httpx.RequestError:
+            raise LLMProviderError("Groq request failed") from None
+
+        try:
+            choice = response.json()["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise LLMSchemaError("Groq response reached the output token limit")
+            output = output_type.model_validate_json(choice["message"]["content"])
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            raise LLMSchemaError("Groq response did not match the requested schema") from None
+
+        return LLMResult(
+            output=output,
+            model=self._model,
+            latency_ms=int((perf_counter() - started) * 1000),
+        )

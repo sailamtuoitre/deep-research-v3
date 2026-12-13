@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -26,6 +26,12 @@ class DecisionResponse(BaseModel):
     reason: str
     actor_id: UUID
     created_at: datetime
+
+
+class AgentDecisionResponse(DecisionResponse):
+    source: Literal["agent"]
+    prompt_version: str
+    model: str
 
 
 class CriteriaResponse(BaseModel):

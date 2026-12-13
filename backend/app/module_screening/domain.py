@@ -11,6 +11,10 @@ class ScreeningConflict(ValueError):
     pass
 
 
+class StaleContext(ScreeningConflict):
+    """The screening state changed while the agent was preparing a proposal."""
+
+
 class CandidateNotFound(LookupError):
     pass
 
