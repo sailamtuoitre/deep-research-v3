@@ -185,6 +185,13 @@ class RunsApiTest(TestCase):
 
         resumed = invoke()
         self.assertEqual(resumed["search_status"], "completed")
+        self.assertEqual(resumed["screening_status"], "completed")
+        candidate, = self.client.get(f"/api/v1/runs/{run_id}/search/candidates").json()
+        decisions = f"/api/v1/runs/{run_id}/screening/candidates/{candidate['id']}/decisions"
+        decision, = self.client.get(decisions).json()
+        self.assertEqual((decision["decision"], decision["reason"]), ("uncertain", "abstract_missing"))
+        self.assertEqual(asyncio.run(steps.load_state(run_id, actor_id=self.caller_id))["entry"], "reading")
+        self.assertEqual(self.client.get(decisions).json(), [decision])
         self.assertEqual(resumed["plan_id"], waiting["plan_id"])
         self.assertEqual(invoke()["search_status"], "completed")
         pmc.search.assert_called_once_with("Workflow handoff")
@@ -259,7 +266,7 @@ class RunsApiTest(TestCase):
                 self.assertEqual(run_search(), outcome)
                 self.assertEqual(run_search(), outcome)
                 state = asyncio.run(steps.load_state(run_id, actor_id=self.caller_id))
-                self.assertEqual(state["entry"], "search" if all_fail else "screening")
+                self.assertEqual(state["entry"], "search" if all_fail else "reading")
                 self.assertEqual(state["search_status"], outcome)
                 self.assertEqual(pmc.search.call_count, MAX_ATTEMPTS_PER_PAIR if all_fail else 1)
                 self.assertEqual(arxiv.search.call_count, MAX_ATTEMPTS_PER_PAIR if all_fail else 2)
