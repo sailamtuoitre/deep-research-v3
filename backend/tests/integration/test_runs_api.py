@@ -151,6 +151,78 @@ class RunsApiTest(TestCase):
         app.dependency_overrides[get_caller_id] = uuid4
         self.assertEqual(self.client.get(f"{url}/candidates").status_code, 404)
 
+    def test_workflow_search_resumes_and_classifies_provider_failures(self):
+        from datetime import timedelta
+        from unittest.mock import Mock
+
+        from sqlalchemy import func, update
+
+        from app.module_search import repository, service
+        from app.module_search.domain import MAX_ATTEMPTS_PER_PAIR, SearchPair
+        from app.module_search.models import SearchAttempt
+        from app.workflow.nodes import PlanRef
+        from app.workflow.steps import ServiceSteps
+
+        def session():
+            return Session(self.connection, join_transaction_mode="create_savepoint")
+
+        for all_fail in (False, True):
+            with self.subTest(all_fail=all_fail):
+                run, _, approval = self._create_pending_approval()
+                run_id = UUID(run["id"])
+                ref = PlanRef(UUID(approval["snapshot"]["plan_id"]), approval["snapshot"]["plan_version"])
+                pmc, arxiv = Mock(), Mock()
+                pmc.search.return_value = []
+                arxiv.search.side_effect = SearchProviderError("timeout")
+                if all_fail:
+                    pmc.search.side_effect = SearchProviderError("timeout")
+                steps = ServiceSteps(session, search_sources={"europe_pmc": pmc, "arxiv": arxiv})
+
+                def run_search():
+                    return asyncio.run(steps.search(run_id, ref, 1, actor_id=self.caller_id))
+
+                def facts():
+                    with session() as db:
+                        return repository.attempt_facts(db, plan_id=ref.id, iteration=1)
+
+                self.assertEqual(run_search(), "blocked")
+                self.assertEqual(facts(), [])
+                response = self.client.post(
+                    f"/api/v1/approvals/{approval['id']}/decision",
+                    json={"snapshot_id": approval["snapshot_id"], "decision": "approve"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+
+                if not all_fail:
+                    with session() as db:
+                        service.execute_search(
+                            db, caller_id=self.caller_id, run_id=run_id,
+                            sources={"europe_pmc": pmc, "arxiv": arxiv},
+                            only=frozenset({SearchPair("europe_pmc", "Review this plan?")}),
+                        )
+                    with session() as db, db.begin():
+                        repository.insert_attempt(
+                            db, plan_id=ref.id, source="arxiv", query="Review this plan?",
+                        )
+                    self.assertEqual(run_search(), "busy")
+                    self.assertEqual(len(facts()), 2)
+                    pmc.search.assert_called_once_with("Review this plan?")
+                    arxiv.search.assert_not_called()
+                    with session() as db, db.begin():
+                        db.execute(update(SearchAttempt).where(SearchAttempt.plan_id == ref.id).values(
+                            started_at=func.clock_timestamp() - timedelta(hours=1),
+                        ))
+
+                outcome = "failed" if all_fail else "partial"
+                self.assertEqual(run_search(), outcome)
+                self.assertEqual(run_search(), outcome)
+                state = asyncio.run(steps.load_state(run_id, actor_id=self.caller_id))
+                self.assertEqual(state["entry"], "search" if all_fail else "screening")
+                self.assertEqual(state["search_status"], outcome)
+                self.assertEqual(pmc.search.call_count, MAX_ATTEMPTS_PER_PAIR if all_fail else 1)
+                self.assertEqual(arxiv.search.call_count, MAX_ATTEMPTS_PER_PAIR if all_fail else 2)
+                self.assertEqual(len(facts()), MAX_ATTEMPTS_PER_PAIR * (2 if all_fail else 1) + (not all_fail))
+
     def test_search_claims_one_running_attempt_and_retries_expired_attempt(self):
         from datetime import timedelta
         from unittest.mock import Mock

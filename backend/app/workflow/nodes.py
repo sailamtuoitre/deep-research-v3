@@ -1,0 +1,69 @@
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import UUID
+
+from app.module_Approval.domain import GateOutcome
+
+from .state import RunStage, WorkflowState
+
+
+@dataclass(frozen=True)
+class PlanRef:
+    id: UUID
+    version: int
+
+
+@dataclass(frozen=True)
+class GateInfo:
+    outcome: GateOutcome
+    approval_id: UUID | None
+    snapshot_id: UUID | None
+
+
+class Steps(Protocol):
+    async def load_state(self, run_id: UUID, *, actor_id: UUID) -> WorkflowState: ...
+    async def plan(self, run_id: UUID, *, actor_id: UUID) -> PlanRef: ...
+    async def ensure_a1(self, run_id: UUID, plan_id: UUID, *, actor_id: UUID) -> GateInfo: ...
+
+
+    async def search(
+        self, run_id: UUID, plan: PlanRef, iteration: int, *, actor_id: UUID,
+    ) -> str: ...
+
+
+def build_nodes(steps: Steps, *, actor_id: UUID) -> dict:
+    async def planning(state: WorkflowState) -> dict:
+        plan = await steps.plan(state["run_id"], actor_id=actor_id)
+        return {
+            "stage": RunStage.PLANNING,
+            "plan_id": plan.id,
+            "plan_version": plan.version,
+            "entry": "a1_gate",
+        }
+
+    async def a1_gate(state: WorkflowState) -> dict:
+        gate = await steps.ensure_a1(state["run_id"], state["plan_id"], actor_id=actor_id)
+        return {
+            "approval_outcome": gate.outcome,
+            "approval_id": gate.approval_id,
+            "snapshot_id": gate.snapshot_id,
+        }
+
+    async def search(state: WorkflowState) -> dict:
+        plan = PlanRef(state["plan_id"], state["plan_version"])
+        iteration = state["iteration"]
+        status = await steps.search(state["run_id"], plan, iteration, actor_id=actor_id)
+        return {"stage": RunStage.SEARCH, "iteration": iteration, "search_status": status}
+
+    async def stop(state: WorkflowState) -> dict:
+        search_status = state.get("search_status")
+        gate = state.get("approval_outcome")
+        if search_status in ("failed", "blocked", "busy"):
+            reason = f"search_{search_status}"
+        elif gate is not None and gate not in (GateOutcome.APPROVED, GateOutcome.PENDING):
+            reason = f"gate_{gate}"
+        else:
+            reason = "unsupported_transition"
+        return {"entry": "stop", "stop_reason": reason}
+
+    return {"planning": planning, "a1_gate": a1_gate, "search": search, "stop": stop}
