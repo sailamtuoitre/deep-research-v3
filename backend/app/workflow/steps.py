@@ -5,6 +5,8 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core.config import Settings, get_settings
+from app.module_screening import service as screening_service
 from app.module_Approval import service as approval
 from app.module_Approval.domain import ApprovalConflict, GateOutcome, GateView
 from app.module_planning.agent import PlanningAgent
@@ -45,8 +47,10 @@ class ServiceSteps:
     def __init__(
         self, session_factory: Callable[[], Session], *, agent: PlanningAgent | None = None,
         search_sources: dict[str, SearchSourcePort] | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._settings = settings if settings is not None else get_settings()
         self._planning = PlanningService(session_factory)
         self._agent = agent
         self._search_sources = search_sources if search_sources is not None else {
@@ -123,6 +127,13 @@ class ServiceSteps:
     def _call_search_service(self, operation: Callable[..., T], **kwargs) -> T:
         with self._session_factory() as db:
             return operation(db, **kwargs)
+
+    async def _build_screening_context(self, *, run_id: UUID, caller_id: UUID, candidate_id: UUID):
+        return await run_in_threadpool(
+            self._call_search_service, screening_service.build_agent_context,
+            run_id=run_id, caller_id=caller_id, candidate_id=candidate_id,
+            max_abstract_chars=self._settings.max_abstract_chars,
+        )
 
     async def search(
         self, run_id: UUID, plan: PlanRef, iteration: int, *, actor_id: UUID,

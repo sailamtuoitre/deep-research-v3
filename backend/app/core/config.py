@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import PostgresDsn, SecretStr
+from pydantic import Field, PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Tìm backend/.env dựa trên vị trí file, kể cả khi chạy từ thư mục gốc.
@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     env: Literal["dev", "prod"] = "dev"
     log_json: bool = False
     screening_agent: Literal["fixed", "llm"] = "fixed"
+    screening_max_candidates: int = Field(default=100, ge=1, le=10000)
+    screening_max_attempts: int = Field(default=2, ge=1, le=5)
+    max_abstract_chars: int = Field(default=3000, ge=200, le=20000)
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
 

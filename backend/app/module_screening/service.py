@@ -27,7 +27,7 @@ from .schemas import AgentDecisionResponse, CriteriaResponse, DecisionCreate, De
 
 
 logger = getLogger(__name__)
-MAX_ABSTRACT_CHARS = 3000
+DEFAULT_MAX_ABSTRACT_CHARS = 3000
 
 
 @dataclass(frozen=True)
@@ -90,7 +90,10 @@ def _insert_decision(
     )
 
 
-def _agent_snapshot(db: Session, caller_id: UUID, run_id: UUID, candidate_id: UUID) -> _ScreeningSnapshot:
+def _agent_snapshot(
+    db: Session, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+    max_abstract_chars: int = DEFAULT_MAX_ABSTRACT_CHARS,
+) -> _ScreeningSnapshot:
     # Dùng cùng khóa run khi đọc và ghi để lấy context và marker nhất quán.
     run = runs.get_run(db, caller_id=caller_id, run_id=run_id, for_update=True)
     candidate = search.get_candidate_text(db, caller_id=caller_id, run_id=run_id, candidate_id=candidate_id)
@@ -108,7 +111,7 @@ def _agent_snapshot(db: Session, caller_id: UUID, run_id: UUID, candidate_id: UU
         latest_decision_source=latest.source if latest else None,
         context=ScreeningContext(
             candidate_id=candidate_id, title=candidate.title,
-            abstract=candidate.abstract[:MAX_ABSTRACT_CHARS] if candidate.abstract is not None else None,
+            abstract=candidate.abstract[:max_abstract_chars] if candidate.abstract is not None else None,
             criteria=[CriterionRef(id=key, text=text) for key, text in criteria.criteria.items()],
         ),
     )
@@ -154,9 +157,10 @@ def count_plan_candidates(
 
 def build_agent_context(
     db: Session, *, caller_id: UUID, run_id: UUID, candidate_id: UUID,
+    max_abstract_chars: int = DEFAULT_MAX_ABSTRACT_CHARS,
 ) -> tuple[ScreeningContext, DecisionMarker]:
     with db.begin():
-        snapshot = _agent_snapshot(db, caller_id, run_id, candidate_id)
+        snapshot = _agent_snapshot(db, caller_id, run_id, candidate_id, max_abstract_chars)
         return snapshot.context, _marker(snapshot)
 
 
