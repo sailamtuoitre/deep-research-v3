@@ -28,7 +28,25 @@ class Settings(BaseSettings):
     screening_max_attempts: int = Field(default=2, ge=1, le=5)
     max_abstract_chars: int = Field(default=3000, ge=200, le=20000)
     groq_api_key: SecretStr | None = None
+    groq_api_key1: SecretStr | None = None
+    groq_api_key2: SecretStr | None = None
+    groq_api_key3: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
+
+
+    def groq_stage_keys(self) -> dict[str, SecretStr]:
+        legacy_key = self.groq_api_key
+        stages = {
+            "planning": self.groq_api_key1,
+            "screening": self.groq_api_key2,
+            "reading": self.groq_api_key3,
+        }
+        keys = {}
+        for stage, key in stages.items():
+            key = key if key and key.get_secret_value().strip() else legacy_key
+            if key and key.get_secret_value().strip():
+                keys[stage] = key
+        return keys
 
 
 @lru_cache(maxsize=1)

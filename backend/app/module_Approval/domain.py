@@ -34,6 +34,7 @@ class GateView:
     approval_id: UUID | None
     snapshot_id: UUID | None
     plan_id: UUID | None
+    decision_reason: str | None = None
 
 
 class Decision(str, Enum):

@@ -1,0 +1,22 @@
+:root {
+  --bg: #f7f7f4;
+  --surface: #fff;
+  --border: #e3e3dd;
+  --border-control: #cfcfc8;
+  --text: #1b1f23;
+  --text-muted: #4a5057;
+  --accent: #0f766e;
+  --accent-on: #fff;
+  --wait-bg: #fdebc8;
+  --wait-fg: #7a3e0a;
+  --wait-line: #b45309;
+  --neutral-bg: #ecece7;
+  --danger-fg: #9b1c1c;
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --touch-min: 44px;
+  --header-h: 60px;
+  --page-max: 1200px;
+  --card-pad: 20px;
+  --font: Inter, system-ui, sans-serif;
+}

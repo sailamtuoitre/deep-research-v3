@@ -31,6 +31,7 @@ class GapAssessmentRef:
     search_iteration: int
     next_action: NextAction
     evidence_ids: tuple[UUID, ...]
+    reason: str | None = None
 
 
 @dataclass(frozen=True)

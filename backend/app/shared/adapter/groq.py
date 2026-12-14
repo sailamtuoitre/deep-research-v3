@@ -1,9 +1,11 @@
 import asyncio
 import json
-from time import perf_counter
+from math import isfinite
+from time import monotonic, perf_counter
 
 import httpx
 
+from app.core.config import Settings
 from app.shared.llm import (
     LLMProviderError,
     LLMRateLimited,
@@ -19,12 +21,24 @@ from app.shared.llm import (
 class GroqLLM:
     """Gọi Groq Chat Completions qua HTTP client do backend quản lý."""
 
-    def __init__(self, client: httpx.AsyncClient, *, api_key: str, model: str) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, *, api_key: str | None = None,
+        stage_keys: dict[str, str] | None = None, model: str,
+    ) -> None:
         self._client = client
         self._api_key = api_key
         self._model = model
+        self._stage_keys = dict(stage_keys or {})
+        self._retry_at: dict[str, float] = {}
 
     async def generate(self, request: LLMRequest, output_type: type[T]) -> LLMResult[T]:
+        api_key = self._stage_keys.get(request.task) or self._api_key
+        if api_key is None:
+            raise LLMProviderError("Groq is not configured for this task.")
+        remaining = self._retry_at.get(api_key, 0.0) - monotonic()
+        if remaining > 0:
+            raise LLMRateLimited(remaining)
+
         schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)
         system = (
             f"{request.system}\n\n"
@@ -35,7 +49,7 @@ class GroqLLM:
             async with asyncio.timeout(request.timeout_s):
                 response = await self._client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    headers={"Authorization": f"Bearer {api_key}"},
                     json={
                         "model": self._model,
                         "messages": [
@@ -59,6 +73,11 @@ class GroqLLM:
                     retry_after = float(error.response.headers["retry-after"])
                 except (KeyError, ValueError):
                     retry_after = None
+                if retry_after is None or not isfinite(retry_after) or retry_after < 0:
+                    retry_after = 30.0
+                self._retry_at[api_key] = max(
+                    self._retry_at.get(api_key, 0.0), monotonic() + retry_after,
+                )
                 raise LLMRateLimited(retry_after) from None
             if status == 400:
                 try:
@@ -84,3 +103,11 @@ class GroqLLM:
             model=self._model,
             latency_ms=int((perf_counter() - started) * 1000),
         )
+
+
+def create_groq_llm(client: httpx.AsyncClient, *, settings: Settings) -> GroqLLM:
+    return GroqLLM(
+        client,
+        stage_keys={stage: key.get_secret_value() for stage, key in settings.groq_stage_keys().items()},
+        model=settings.groq_model,
+    )

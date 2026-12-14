@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.module_Approval.domain import ApprovalConflict
-from app.module_Approval.service import get_approved_plan
+from app.module_Approval.a1_queries import get_approved_plan
 from app.module_planning import service as planning
 from app.module_planning.schemas import PlanResponse
 from app.module_runs import service as runs

@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.module_Approval.service import get_approved_plan
+from app.module_Approval.a1_queries import get_approved_plan
 from app.module_planning.domain import PlanSubquestion
 from app.module_runs import service as runs
 from app.module_runs.domain import RunStatus
@@ -206,6 +206,9 @@ async def _prepare_proposal(
         passages=index.passages, subquestions=target.subquestions,
     )
     ctx.paper_title = target.paper.title
+    ctx.pdf_page_ids = frozenset(
+        passage_id for passage_id, locator in index.locators.items() if isinstance(locator, PdfLocator)
+    )
     ctx.sections = {
         passage_id: tuple(locator.section) if isinstance(locator, Locator) else (f"Page {locator.page}",)
         for passage_id, locator in index.locators.items()

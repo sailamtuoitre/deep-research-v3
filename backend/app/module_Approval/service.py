@@ -3,31 +3,15 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from app.module_planning.repository import find_current_plan
 from app.module_planning.schemas import PlanResponse
 from app.module_runs import service as runs
 from app.module_runs.domain import Run, RunStatus
 
 from . import repository
+from .a1_queries import current_plan as _current_plan, get_approved_plan, matches_plan as _matches_plan
 from .domain import ApprovalConflict, Decision, GateOutcome, GateView, content_hash
 from .models import ApprovalRequest
 from .schemas import ApprovalDecisionResponse, ApprovalResponse, SubmitDecisionRequest
-
-
-def _current_plan(db: Session, run: Run) -> PlanResponse | None:
-    plan = find_current_plan(db, run_id=run.id)
-    return PlanResponse.model_validate(plan) if plan is not None else None
-
-
-def _matches_plan(request: ApprovalRequest, plan: PlanResponse | None) -> bool:
-    snapshot = request.snapshot
-    return (
-        plan is not None
-        and snapshot.plan_id == plan.id
-        and snapshot.plan_version == plan.version
-        and snapshot.content_hash == content_hash(plan.model_dump(mode="json"))
-        and snapshot.content_hash == content_hash(snapshot.payload)
-    )
 
 
 def _is_current(request: ApprovalRequest, run: Run, plan: PlanResponse | None) -> bool:
@@ -84,20 +68,6 @@ def _response(request: ApprovalRequest, is_current: bool) -> ApprovalResponse:
     return ApprovalResponse.model_validate(request).model_copy(update={"is_current": is_current})
 
 
-def get_approved_plan(db: Session, *, run: Run) -> PlanResponse:
-    plan = _current_plan(db, run)
-    if plan is not None:
-        snapshot = repository.find_approved_snapshot(db, run_id=run.id, plan_id=plan.id)
-        if (
-            snapshot is not None
-            and snapshot.plan_version == plan.version
-            and snapshot.content_hash == content_hash(snapshot.payload)
-            and snapshot.content_hash == content_hash(plan.model_dump(mode="json"))
-        ):
-            return PlanResponse.model_validate(snapshot.payload)
-    raise ApprovalConflict("The current plan must be approved at A1.")
-
-
 def _ensure_pending_a1(
     db: Session, run: Run, plan: PlanResponse,
 ) -> tuple[ApprovalRequest, bool]:
@@ -145,11 +115,16 @@ def get_or_create_a1(db: Session, run_id: UUID, plan_id: UUID, *, actor_id: UUID
         raise ApprovalConflict("Run must be pending A1 to create an approval request.")
 
 
-def get_or_create_a2(db: Session, run_id: UUID, *, actor_id: UUID) -> GateView:
+def get_or_create_a2(
+    db: Session, run_id: UUID, *, actor_id: UUID, expected_assessment_id: UUID | None = None,
+    expected_plan_id: UUID | None = None, expected_plan_version: int | None = None,
+) -> GateView:
     from . import evidence
 
-    request, _ = evidence.create_request(db, caller_id=actor_id, run_id=run_id)
-    return GateView(GateOutcome(request.status), request.id, request.snapshot_id, request.snapshot.plan_id)
+    return evidence.ensure_gate(
+        db, caller_id=actor_id, run_id=run_id, expected_assessment_id=expected_assessment_id,
+        expected_plan_id=expected_plan_id, expected_plan_version=expected_plan_version,
+    )
 
 
 def list_requests(

@@ -54,9 +54,12 @@ class RunsApiTest(TestCase):
 
         app.dependency_overrides[get_db] = test_db
         app.dependency_overrides[get_caller_id] = lambda: self.caller_id
-        settings = get_settings().model_copy(update={"groq_api_key": SecretStr("test")})
+        settings = get_settings().model_copy(update={
+            "groq_api_key": SecretStr("test"), "groq_api_key1": None,
+            "groq_api_key2": None, "groq_api_key3": None, "screening_agent": "fixed",
+        })
         self.enterContext(patch("app.main.get_settings", return_value=settings))
-        self.enterContext(patch("app.main.GroqLLM", return_value=DefaultPlanningLLM()))
+        self.enterContext(patch("app.main.create_groq_llm", return_value=DefaultPlanningLLM()))
         self.client = self.enterContext(TestClient(app))
 
     def _create_pending_approval(self):
@@ -211,7 +214,7 @@ class RunsApiTest(TestCase):
                 links = questions if cover_all else questions[:1]
                 return LLMResult(output_type.model_validate({
                     "evidences": [{
-                        "passage_id": "p1", "excerpt": "Eight samples", "subquestion_ids": [*links, links[0]],
+                        "span_ids": ["p1:s1"], "subquestion_ids": [*links, links[0]],
                     }],
                 }), "reading-fixture", 0)
 
@@ -281,7 +284,7 @@ class RunsApiTest(TestCase):
         decisions = history()
         self.assertEqual(decisions["Workflow rule result"][1:], ("uncertain", "abstract_missing", "rule", None, None))
         self.assertEqual(decisions["Workflow agent result"][1:], (
-            "include", "Fixture matches the approved criterion.", "agent", "screening.v1", "b6-fixture",
+            "include", "Fixture matches the approved criterion.", "agent", "screening.v2", "b6-fixture",
         ))
         self.assertCountEqual([payload["title"] for payload in calls], ["Workflow agent result", "Workflow missing source"])
         self.assertEqual(asyncio.run(steps().load_state(run_id, actor_id=self.caller_id))["entry"], "reading")
@@ -298,7 +301,7 @@ class RunsApiTest(TestCase):
         self.assertIs(type(evidence["plan_version"]), int)
         self.assertEqual(evidence["source_hash"], full_text.source_hash)
         self.assertEqual(evidence["locator"], {"kind": "jats_paragraph", "paragraph": 1, "section": ["Results"]})
-        self.assertEqual(evidence["excerpt"], "Eight samples")
+        self.assertEqual(evidence["excerpt"], "Eight samples were analyzed.")
         self.assertEqual(evidence["verification_status"], "source_verified")
         self.assertEqual(resumed["reading_missing_candidate_ids"], [UUID(missing["id"])])
         with Session(self.connection, join_transaction_mode="create_savepoint") as db:
@@ -351,11 +354,77 @@ class RunsApiTest(TestCase):
         revision = {"criterion_ids": [calls[0]["criteria"][0]["id"]], "reason": "Reviewer reassessed scope."}
         a2_url = f"/api/v1/runs/{run_id}/approvals/a2"
         report_url = f"/api/v1/runs/{run_id}/report"
+        findings_url = f"/api/v1/runs/{run_id}/synthesis/findings"
+        approvals_url = f"/api/v1/runs/{run_id}/approvals?gate=A2"
         if cover_all:
-            downstream = self.client.post(a2_url)
+            self.assertEqual(resumed["workflow_outcome"], "waiting_a2")
+            self.assertEqual(resumed["a2_approval_id"], repeated["a2_approval_id"])
+            self.assertEqual(resumed["evidence_snapshot_id"], repeated["evidence_snapshot_id"])
+            self.assertNotIn("report_id", resumed)
+            a2, = self.client.get(approvals_url).json()
+            self.assertEqual(a2["id"], str(resumed["a2_approval_id"]))
+            self.assertEqual(a2["snapshot_id"], str(resumed["evidence_snapshot_id"]))
+            payload = a2["snapshot"]["payload"]
+            self.assertEqual(payload["assessment"]["id"], assessment["id"])
+            self.assertEqual(payload["workflow_context"]["gap_input_fingerprint"], gap.input_fingerprint)
+            self.assertEqual(payload["screening_decision_ids"], {
+                candidate["id"]: decisions["Workflow agent result"][0],
+            })
+            self.assertEqual(payload["evidence"], [evidence])
+            self.assertEqual(self.client.post(a2_url).status_code, 200)
+            request = {"evidence_snapshot_id": a2["snapshot_id"]}
+            self.assertEqual(self.client.post(findings_url, json=request).status_code, 409)
+            response = self.client.post(
+                f"/api/v1/approvals/{a2['id']}/decision",
+                json={"snapshot_id": a2["snapshot_id"], "decision": "approve"},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            # A Report failure after Synthesis must preserve its committed ID for retry.
+            from app.module_report.domain import ReportConflict
+            with patch("app.workflow.steps.report_service.create_report", side_effect=ReportConflict("report_conflict")):
+                blocked = invoke()
+            self.assertEqual(blocked["stop_reason"], "report_conflict")
+            self.assertNotIn("report_id", blocked)
+            completed = invoke()
+            self.assertEqual(completed["finding_id"], blocked["finding_id"])
+            finding, = self.client.get(findings_url).json()
+            self.assertEqual(finding["id"], str(completed["finding_id"]))
+            self.assertEqual(finding["evidence_snapshot_id"], a2["snapshot_id"])
+            self.assertEqual(finding["findings"][0]["extracted_result"], evidence["excerpt"])
         else:
-            downstream = self.client.post(report_url, json={"status": "draft"})
-        self.assertEqual(downstream.status_code, 201, downstream.text)
+            self.assertEqual(self.client.get(approvals_url).json(), [])
+            self.assertEqual(self.client.get(findings_url).json(), [])
+            completed = repeated
+            self.assertEqual(resumed["report_id"], completed["report_id"])
+
+        self.assertEqual(completed["workflow_outcome"], "completed")
+        self.assertEqual(completed["report_status"], "reviewed" if cover_all else "draft")
+        historical_url = f"{report_url}?version={completed['report_version']}"
+        report_response = self.client.get(historical_url)
+        self.assertEqual(report_response.status_code, 200, report_response.text)
+        report = report_response.json()
+        self.assertEqual(report["id"], str(completed["report_id"]))
+        self.assertIs(type(report["version"]), int)
+        self.assertEqual(report["content"]["gap_assessment_id"], assessment["id"])
+        self.assertEqual(report["content"]["evidence_snapshot_id"], a2["snapshot_id"] if cover_all else None)
+        self.assertEqual(report["references"], [{
+            "evidence_id": evidence["id"],
+            **{key: evidence[key] for key in ("paper_id", "source_url", "source_version", "source_hash", "locator")},
+        }])
+        self.assertTrue(any("full_text_unavailable" in item for item in report["limitations"]))
+        replayed = invoke()
+        self.assertEqual(replayed["report_id"], completed["report_id"])
+        self.assertEqual(replayed["report_version"], completed["report_version"])
+        self.assertEqual(provider.fetch.call_count, 2)
+        self.assertEqual(len(reading_calls), 1)
+
+        manual_request = {"status": report["status"], "limitations": ["Reviewer added a source limitation."]}
+        if cover_all:
+            manual_request["finding_id"] = report["finding_id"]
+        edited = self.client.post(report_url, json=manual_request)
+        self.assertEqual(edited.status_code, 201, edited.text)
+        self.assertEqual(invoke()["stop_reason"], "report_conflict")
+        self.assertEqual(self.client.get(report_url).json(), edited.json())
 
         # An include-to-include revision invalidates the exact decision in the assessment.
         replacement = self.client.post(url, json={**revision, "decision": "include"})
@@ -382,6 +451,13 @@ class RunsApiTest(TestCase):
         self.assertEqual(after_exclude["iteration"], 1)
         self.assertEqual(after_exclude["reading_status"], "completed")
         self.assertEqual(after_exclude["evidence_ids"], [])
+        self.assertEqual(after_exclude["workflow_outcome"], "completed")
+        empty_draft = self.client.get(report_url).json()
+        self.assertEqual(empty_draft["references"], [])
+        self.assertEqual(empty_draft["status"], "draft")
+        self.assertEqual(self.client.get(historical_url).json(), report)
+        if cover_all:
+            self.assertEqual(self.client.get(findings_url).json()[0]["status"], "stale")
         self.assertEqual(len(after_exclude["reading_result_ids"]), 1)
         self.assertEqual(provider.fetch.call_count, 2)
         self.assertEqual(self.client.get(evidence_url).json(), [evidence])
@@ -619,6 +695,90 @@ class RunsApiTest(TestCase):
         with Session(isolated) as db:
             self.assertEqual(len(list(db.scalars(select(GapAssessment)))), 2)
 
+        from app.module_Approval import evidence as approval_evidence
+        from app.module_Approval.repository import find_pending
+        from app.module_Approval.service import get_or_create_a2
+        from app.module_report.schemas import ReportCreate
+        from app.module_report.service import create_report
+        from app.module_synthesis.schemas import FindingsCreate
+        from app.module_synthesis.service import create_findings
+
+        def race_writes(operation):
+            synchronized = Barrier(2)
+
+            def write():
+                with isolated.connect() as connection, Session(connection) as db:
+                    pid = connection.scalar(text("SELECT pg_backend_pid()"))
+                    connection.rollback()
+                    synchronized.wait(timeout=10)
+                    return pid, operation(db)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tasks = [pool.submit(write) for _ in range(2)]
+                first, second = (task.result(timeout=15) for task in tasks)
+            self.assertNotEqual(first[0], second[0])
+            return first[1], second[1]
+
+        from app.module_Approval.domain import ApprovalConflict, content_hash
+        from app.module_Approval.models import ApprovalSnapshot
+        from app.module_runs.service import RunNotFound
+
+        plan_id = UUID(candidate["plan_id"])
+        expected = {
+            "expected_assessment_id": first_gap.assessment_id,
+            "expected_plan_id": plan_id,
+            "expected_plan_version": 1,
+        }
+        for changed, code in (
+            ({"expected_assessment_id": uuid4()}, "gap_assessment_superseded"),
+            ({"expected_plan_id": uuid4()}, "gap_plan_changed"),
+            ({"expected_plan_version": 2}, "gap_plan_changed"),
+        ):
+            with self.subTest(changed=changed), Session(isolated) as db:
+                with self.assertRaisesRegex(ApprovalConflict, code):
+                    get_or_create_a2(db, run_id, actor_id=self.caller_id, **{**expected, **changed})
+        with Session(isolated) as db, self.assertRaises(RunNotFound):
+            get_or_create_a2(db, run_id, actor_id=uuid4(), **expected)
+
+        a2, duplicate = race_writes(lambda db: get_or_create_a2(
+            db, run_id, actor_id=self.caller_id, expected_assessment_id=first_gap.assessment_id,
+            expected_plan_id=plan_id, expected_plan_version=1,
+        ))
+        self.assertEqual(a2, duplicate)
+        self.assertEqual(a2.outcome, "pending")
+        approvals, = self.client.get(f"{base}/approvals?gate=A2").json()
+        self.assertEqual(approvals["id"], str(a2.approval_id))
+
+        # Recreate the pre-versioned payload for a workflow assessment from this checkout.
+        with Session(isolated) as db, db.begin():
+            snapshot = db.get_one(ApprovalSnapshot, a2.snapshot_id)
+            snapshot.payload = {key: value for key, value in snapshot.payload.items() if key != "workflow_context"}
+            snapshot.content_hash = content_hash(snapshot.payload)
+        with Session(isolated) as db:
+            self.assertEqual(get_or_create_a2(db, run_id, actor_id=self.caller_id, **expected), a2)
+
+        decision_url = f"/api/v1/approvals/{a2.approval_id}/decision"
+        decision_body = {"snapshot_id": str(a2.snapshot_id), "decision": "approve"}
+        decision = self.client.post(decision_url, json=decision_body)
+        self.assertEqual(decision.status_code, 200, decision.text)
+        self.assertEqual(self.client.post(decision_url, json=decision_body).json(), decision.json())
+        self.assertEqual(self.client.post(decision_url, json={
+            **decision_body, "decision": "reject", "reason": "Changed decision.",
+        }).status_code, 409)
+
+        scope = {"caller_id": self.caller_id, "run_id": run_id}
+        with Session(isolated) as db:
+            finding, created = create_findings(db, **scope, request=FindingsCreate(evidence_snapshot_id=a2.snapshot_id))
+            self.assertTrue(created)
+
+        first, second = race_writes(lambda db: create_report(
+            db, **scope, request=ReportCreate(status="reviewed", finding_id=finding.id),
+            expected_assessment_id=first_gap.assessment_id, expected_snapshot_id=a2.snapshot_id,
+        ))
+        self.assertEqual(first[0], second[0])
+        self.assertCountEqual([first[1], second[1]], [True, False])
+        self.assertEqual(first[0].version, 1)
+
         with Session(isolated) as db, db.begin():
             stored = db.get_one(EvidenceRecord, first_gap.evidence_ids[0])
             stored.subquestion_ids = ["outside-plan"]
@@ -631,6 +791,37 @@ class RunsApiTest(TestCase):
                     expected_plan_version=1, search_iteration=1,
                 )
 
+
+        # A failed replacement rolls back the supersede written earlier in its transaction.
+        gap_url = f"{base}/gap-check/assessments"
+        manual = {
+            "plan_id": str(plan_id), "coverage": 1, "evidence_ids": [str(legacy_id)],
+            "budget_used": 1, "next_action": "proceed",
+        }
+        self.assertEqual(self.client.post(gap_url, json={**manual, "reason": "First manual scope."}).status_code, 201)
+        a2_url = f"{base}/approvals/a2"
+        pending = self.client.post(a2_url)
+        self.assertEqual(pending.status_code, 201, pending.text)
+        self.assertEqual(self.client.post(gap_url, json={**manual, "reason": "Second manual scope."}).status_code, 201)
+        with Session(isolated) as db, patch.object(
+            approval_evidence.repository, "insert_request", side_effect=RuntimeError("A2 test rollback"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "A2 test rollback"):
+                approval_evidence.create_request(db, **scope)
+        with Session(isolated) as db:
+            row = find_pending(db, run_id, gate="A2")
+            self.assertEqual(str(row.id), pending.json()["id"])
+        replacement = self.client.post(a2_url)
+        self.assertEqual(replacement.status_code, 201, replacement.text)
+        self.assertNotEqual(replacement.json()["id"], pending.json()["id"])
+        body = replacement.json()
+        response = self.client.post(f"/api/v1/approvals/{body['id']}/decision", json={
+            "snapshot_id": body["snapshot_id"], "decision": "request_revision", "reason": "Check coverage.",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        with Session(isolated) as db:
+            resolved = get_or_create_a2(db, run_id, actor_id=self.caller_id)
+            self.assertEqual((resolved.outcome, resolved.decision_reason), ("revision_requested", "Check coverage."))
 
     def test_screen_all_postgres_budget_provider_and_manual_matrix(self):
         from unittest.mock import patch
@@ -784,7 +975,10 @@ class RunsApiTest(TestCase):
                 arxiv.search.side_effect = SearchProviderError("timeout")
                 if all_fail:
                     pmc.search.side_effect = SearchProviderError("timeout")
-                steps = ServiceSteps(session, search_sources={"europe_pmc": pmc, "arxiv": arxiv})
+                steps = ServiceSteps(
+                    session, search_sources={"europe_pmc": pmc, "arxiv": arxiv},
+                    settings=get_settings().model_copy(update={"screening_agent": "fixed"}),
+                )
 
                 def run_search():
                     return asyncio.run(steps.search(run_id, ref, 1, actor_id=self.caller_id))
@@ -1364,7 +1558,7 @@ class RunsApiTest(TestCase):
         agent_url = f"{url}/agent"
         from app.shared.llm import LLMTimeoutError
 
-        with patch.object(app.state, "llm", None):
+        with patch.object(app.state, "reading_llm", None):
             unavailable = self.client.post(agent_url)
         self.assertEqual(unavailable.status_code, 503, unavailable.text)
         self.assertEqual(unavailable.json(), {"detail": "reading_llm_unavailable"})

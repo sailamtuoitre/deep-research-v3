@@ -5,6 +5,7 @@ from typing import Literal, NotRequired, TypedDict
 from uuid import UUID
 
 from app.module_Approval.domain import GateOutcome
+from app.module_report.schemas import ReportStatus
 from app.module_Gap_Check.domain import GapAssessmentRef, NextAction
 
 
@@ -14,6 +15,7 @@ class RunStage(StrEnum):
     SCREENING = "screening"
     READING = "reading"
     GAP_CHECK = "gap_check"
+    A2 = "a2_gate"
     SYNTHESIS = "synthesis"
     REPORT = "report"
 
@@ -38,6 +40,32 @@ class GapOutcome:
     error_code: str | None = None
 
 
+@dataclass(frozen=True)
+class A2Outcome:
+    outcome: GateOutcome
+    approval_id: UUID | None = None
+    snapshot_id: UUID | None = None
+    reason: str | None = None
+    error_code: str | None = None
+    failed: bool = False
+
+
+@dataclass(frozen=True)
+class FindingsOutcome:
+    finding_id: UUID | None = None
+    error_code: str | None = None
+    failed: bool = False
+
+
+@dataclass(frozen=True)
+class ReportOutcome:
+    report_id: UUID | None = None
+    version: int | None = None
+    status: ReportStatus | None = None
+    error_code: str | None = None
+    failed: bool = False
+
+
 class WorkflowState(TypedDict):
     run_id: UUID
     iteration: int
@@ -45,7 +73,7 @@ class WorkflowState(TypedDict):
     plan_id: NotRequired[UUID]
     plan_version: NotRequired[int]
     stage: NotRequired[RunStage]
-    evidence_snapshot_id: NotRequired[UUID]
+    evidence_snapshot_id: NotRequired[UUID | None]
     approval_id: NotRequired[UUID | None]
     snapshot_id: NotRequired[UUID | None]
     approval_outcome: NotRequired[GateOutcome]
@@ -63,3 +91,15 @@ class WorkflowState(TypedDict):
     gap_assessment_iteration: NotRequired[int | None]
     gap_next_action: NotRequired[NextAction | None]
     gap_error_code: NotRequired[str | None]
+    gap_reason: NotRequired[str | None]
+    a2_outcome: NotRequired[GateOutcome]
+    a2_approval_id: NotRequired[UUID | None]
+    a2_decision_reason: NotRequired[str | None]
+    a2_error_code: NotRequired[str | None]
+    finding_id: NotRequired[UUID | None]
+    synthesis_error_code: NotRequired[str | None]
+    report_id: NotRequired[UUID | None]
+    report_version: NotRequired[int | None]
+    report_status: NotRequired[ReportStatus | None]
+    report_error_code: NotRequired[str | None]
+    workflow_outcome: NotRequired[Literal["waiting_a2", "completed", "blocked", "failed"]]

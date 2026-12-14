@@ -10,7 +10,7 @@ from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.core.request_id import RequestIDMiddleware
 from app.module_screening.agent import FixedScreeningAgent, ScreeningAgent
-from app.shared.adapter.groq import GroqLLM
+from app.shared.adapter.groq import create_groq_llm
 
 
 @asynccontextmanager
@@ -18,20 +18,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Khởi tạo logging và LLM dùng chung trong vòng đời backend."""
     setup_logging()
     settings = get_settings()
-    if settings.groq_api_key is None or not settings.groq_api_key.get_secret_value():
-        if settings.screening_agent == "llm":
-            raise RuntimeError("SCREENING_AGENT=llm requires a Groq API key.")
-        app.state.llm = None
-        app.state.screening_agent = FixedScreeningAgent()
-        yield
-        return
+    stage_keys = settings.groq_stage_keys()
+    if settings.screening_agent == "llm" and "screening" not in stage_keys:
+        raise RuntimeError("SCREENING_AGENT=llm requires GROQ_API_KEY2 or GROQ_API_KEY.")
 
     async with httpx.AsyncClient() as client:
-        app.state.llm = GroqLLM(
-            client, api_key=settings.groq_api_key.get_secret_value(), model=settings.groq_model
-        )
+        llm = create_groq_llm(client, settings=settings)
+        app.state.llm = llm if "planning" in stage_keys else None
+        app.state.reading_llm = llm if "reading" in stage_keys else None
         app.state.screening_agent = (
-            ScreeningAgent(app.state.llm) if settings.screening_agent == "llm" else FixedScreeningAgent()
+            ScreeningAgent(llm) if settings.screening_agent == "llm" else FixedScreeningAgent()
         )
         yield
 

@@ -3,6 +3,7 @@ from logging import getLogger
 from typing import Literal, TypeVar
 from uuid import UUID
 
+from httpx import AsyncClient
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -11,17 +12,25 @@ from app.core.config import Settings, get_settings
 from app.module_Gap_Check import service as gap_service
 from app.module_Gap_Check.domain import GapCheckConflict, GapPolicy
 from app.module_Reading import service as reading_service
+from app.module_Reading.adapters.sources import ReadingSources
 from app.module_Reading.agent import ReadingAgent
 from app.module_Reading.domain import FullTextError, ReadingBlocked, ReadingConflict
 from app.module_Reading.ports import FullTextProvider
 from app.module_screening import service as screening_service
 from app.module_screening.agent import FixedScreeningAgent, ScreeningAgent, ScreeningProposal
 from app.module_screening.domain import CandidateNotFound, ScreeningConflict, StaleScreeningContext
+from app.shared.adapter.groq import create_groq_llm
 from app.shared.llm import LLMError, LLMProviderError, LLMSchemaError, LLMTimeoutError, ProposalRejected
 from app.module_Approval import service as approval
 from app.module_Approval.domain import ApprovalConflict, GateOutcome, GateView
 from app.module_planning.agent import PlanningAgent
 from app.module_planning.service import PlanningService, create_initial_plan
+from app.module_report import service as report_service
+from app.module_report.domain import ReportConflict
+from app.module_report.schemas import ReportCreate, ReportStatus
+from app.module_synthesis import service as synthesis_service
+from app.module_synthesis.domain import SynthesisConflict
+from app.module_synthesis.schemas import FindingsCreate
 from app.module_runs import service as runs
 from app.module_runs.domain import Run, RunRuleViolation, RunStatus
 
@@ -32,7 +41,7 @@ from app.module_search.domain import MAX_ATTEMPTS_PER_PAIR, SearchConflict, Sear
 from app.module_search.ports import SearchSourcePort
 
 from .nodes import GateInfo, PlanRef
-from .state import GapOutcome, ReadingOutcome, RunStage, WorkflowState
+from .state import A2Outcome, FindingsOutcome, GapOutcome, ReadingOutcome, ReportOutcome, RunStage, WorkflowState
 
 
 logger = getLogger(__name__)
@@ -77,6 +86,25 @@ class ServiceSteps:
         self._search_sources = search_sources if search_sources is not None else {
             "europe_pmc": EuropePmcSource(), "arxiv": ArxivSource(),
         }
+
+    @classmethod
+    def from_groq(
+        cls, session_factory: Callable[[], Session], client: AsyncClient, *,
+        settings: Settings | None = None,
+    ) -> "ServiceSteps":
+        """Build the workflow with the same stage keys as the API."""
+        settings = settings if settings is not None else get_settings()
+        keys = settings.groq_stage_keys()
+        if settings.screening_agent == "llm" and "screening" not in keys:
+            raise ValueError("SCREENING_AGENT=llm requires GROQ_API_KEY2 or GROQ_API_KEY.")
+        llm = create_groq_llm(client, settings=settings)
+        return cls(
+            session_factory, settings=settings,
+            agent=PlanningAgent(llm) if "planning" in keys else None,
+            screening_agent=ScreeningAgent(llm) if settings.screening_agent == "llm" else None,
+            reading_provider=ReadingSources(),
+            reading_agent=ReadingAgent(llm) if "reading" in keys else None,
+        )
 
     def _read_run(self, run_id: UUID, actor_id: UUID) -> Run:
         with self._session_factory() as db:
@@ -328,6 +356,71 @@ class ServiceSteps:
             logger.exception("Gap Check database operation failed for run_id=%s", run_id)
             return GapOutcome("failed", error_code="gap_storage_error")
         return GapOutcome("completed", assessment=result)
+
+
+    async def ensure_a2(
+        self, run_id: UUID, plan: PlanRef, *, actor_id: UUID, expected_assessment_id: UUID,
+    ) -> A2Outcome:
+        try:
+            result = await run_in_threadpool(
+                self._in_session, approval.get_or_create_a2, run_id=run_id, actor_id=actor_id,
+                expected_plan_id=plan.id, expected_plan_version=plan.version,
+                expected_assessment_id=expected_assessment_id,
+            )
+        except (ApprovalConflict, SearchConflict, runs.RunNotFound) as error:
+            code = str(error)
+            if code not in ("gap_assessment_superseded", "gap_plan_changed", "gap_workflow_context_required"):
+                code = "a2_stale"
+            return A2Outcome(GateOutcome.STALE, error_code=code)
+        except SQLAlchemyError:
+            logger.error(
+                "A2 storage error run_id=%s plan_id=%s plan_version=%s assessment_id=%s",
+                run_id, plan.id, plan.version, expected_assessment_id,
+            )
+            return A2Outcome(GateOutcome.STALE, error_code="a2_storage_error", failed=True)
+        return A2Outcome(result.outcome, result.approval_id, result.snapshot_id, result.decision_reason)
+
+    async def synthesize(
+        self, run_id: UUID, *, actor_id: UUID, expected_snapshot_id: UUID,
+    ) -> FindingsOutcome:
+        try:
+            findings, _ = await run_in_threadpool(
+                self._in_session, synthesis_service.create_findings, caller_id=actor_id, run_id=run_id,
+                request=FindingsCreate(evidence_snapshot_id=expected_snapshot_id),
+            )
+        except SynthesisConflict:
+            return FindingsOutcome(error_code="synthesis_findings_conflict")
+        except (ApprovalConflict, SearchConflict, runs.RunNotFound):
+            return FindingsOutcome(error_code="a2_stale")
+        except SQLAlchemyError:
+            logger.error("Synthesis storage error run_id=%s snapshot_id=%s", run_id, expected_snapshot_id)
+            return FindingsOutcome(error_code="synthesis_storage_error", failed=True)
+        return FindingsOutcome(finding_id=findings.id)
+
+    async def write_report(
+        self, run_id: UUID, *, actor_id: UUID, expected_assessment_id: UUID,
+        expected_snapshot_id: UUID | None, finding_id: UUID | None, status: ReportStatus,
+    ) -> ReportOutcome:
+        try:
+            report, _ = await run_in_threadpool(
+                self._in_session, report_service.create_report, caller_id=actor_id, run_id=run_id,
+                expected_assessment_id=expected_assessment_id, expected_snapshot_id=expected_snapshot_id,
+                request=ReportCreate(status=status, finding_id=finding_id),
+            )
+        except ReportConflict as error:
+            code = str(error)
+            if not code.startswith(("report_", "gap_")):
+                code = "report_conflict"
+            return ReportOutcome(error_code=code)
+        except (ApprovalConflict, SearchConflict, ScreeningConflict, runs.RunNotFound):
+            return ReportOutcome(error_code="report_scope_changed")
+        except SQLAlchemyError:
+            logger.error(
+                "Report storage error run_id=%s assessment_id=%s snapshot_id=%s finding_id=%s",
+                run_id, expected_assessment_id, expected_snapshot_id, finding_id,
+            )
+            return ReportOutcome(error_code="report_storage_error", failed=True)
+        return ReportOutcome(report.id, report.version, report.status)
 
 
 DatabaseSteps = ServiceSteps

@@ -4,7 +4,10 @@ from langgraph.graph import END, START, StateGraph
 
 from .nodes import Steps, build_nodes
 from .state import WorkflowState
-from .transitions import after_a1, after_gap_check, after_reading, after_screening, after_search, route_entry
+from .transitions import (
+    after_a1, after_a2, after_gap_check, after_reading, after_report,
+    after_screening, after_search, after_synthesis, route_entry,
+)
 
 
 ENTRY_NODES = {
@@ -38,7 +41,13 @@ def build_graph(steps: Steps, *, actor_id: UUID):
         "screening", after_screening, {"reading": ENTRY_NODES["reading"], "stop": "stop"},
     )
     graph.add_conditional_edges("reading", after_reading, {"gap_check": "gap_check", "stop": "stop"})
-    graph.add_conditional_edges("gap_check", after_gap_check, {"done": END, "stop": "stop"})
+    graph.add_conditional_edges(
+        "gap_check", after_gap_check, {"a2_gate": "a2_gate", "report_draft": "report_draft", "stop": "stop"},
+    )
+    graph.add_conditional_edges("a2_gate", after_a2, {"synthesis": "synthesis", "wait": END, "stop": "stop"})
+    graph.add_conditional_edges("synthesis", after_synthesis, {"report_reviewed": "report_reviewed", "stop": "stop"})
+    for node in ("report_draft", "report_reviewed"):
+        graph.add_conditional_edges(node, after_report, {"done": END, "stop": "stop"})
     graph.add_edge("stop", END)
     return graph.compile()
 

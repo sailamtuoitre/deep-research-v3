@@ -72,7 +72,7 @@ async def record_agent_evidence(
     run_id: UUID, candidate_id: UUID, request: Request, response: Response,
     caller_id: Caller, db: Database, provider: Provider,
 ) -> AgentEvidenceResponse:
-    llm = getattr(request.app.state, "llm", None)
+    llm = getattr(request.app.state, "reading_llm", None)
     if llm is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="reading_llm_unavailable")
     try:

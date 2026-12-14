@@ -23,3 +23,9 @@ def list_findings(db: Session, *, run_id: UUID) -> list[ResearchFindings]:
         select(ResearchFindings).where(ResearchFindings.run_id == run_id)
         .order_by(ResearchFindings.created_at, ResearchFindings.id)
     ))
+
+
+def get_findings(db: Session, *, run_id: UUID, finding_id: UUID) -> ResearchFindings | None:
+    return db.scalar(select(ResearchFindings).where(
+        ResearchFindings.id == finding_id, ResearchFindings.run_id == run_id,
+    ))

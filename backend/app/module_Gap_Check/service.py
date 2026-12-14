@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.module_Approval.domain import content_hash
-from app.module_Approval.service import get_approved_plan
+from app.module_Approval.a1_queries import get_approved_plan
 from app.module_planning.domain import normalize_subquestions
 from app.module_planning import service as planning
 from app.module_planning.schemas import PlanResponse
@@ -20,6 +20,7 @@ from app.module_screening.domain import ScreeningConflict
 from . import repository
 from .domain import CoverageDecision, GapAssessmentRef, GapCheckConflict, GapPolicy, NextAction, assess_coverage
 from .models import GapAssessment
+from .queries import AssessmentView, read_latest_assessment
 from .schemas import AssessmentCreate, AssessmentResponse
 
 
@@ -178,27 +179,32 @@ def assess_reading_results(
                 next_action=decision.next_action.value, reason=reason,
             ))
         ref = GapAssessmentRef(row.id, row.iteration, search_iteration, NextAction(row.next_action),
-                               tuple(UUID(item) for item in row.evidence_ids))
+                               tuple(UUID(item) for item in row.evidence_ids), row.reason)
     return ref
 
 
 def require_current_assessment(
-    db: Session, *, run: Run, plan: PlanResponse, assessment_id: UUID,
-) -> None:
-    latest = repository.find_latest_assessment(db, plan_id=plan.id)
-    if latest is None or latest.id != assessment_id:
+    db: Session, *, run: Run, plan: PlanResponse, assessment_id: UUID | None = None,
+) -> AssessmentView:
+    """Validate the latest assessment under the caller's transaction and run lock."""
+    latest = read_latest_assessment(db, plan_id=plan.id)
+    if latest is None or (assessment_id is not None and latest.assessment.id != assessment_id):
         raise GapCheckConflict("gap_assessment_superseded")
-    if latest.input_fingerprint is None:
-        return
     if run.status != RunStatus.SEARCHING:
         raise GapCheckConflict("gap_run_not_searching")
+    if latest.workflow_context is None or latest.search_iteration is None or latest.input_fingerprint is None:
+        if assessment_id is not None:
+            raise GapCheckConflict("gap_workflow_context_required")
+        return latest
+
     policy = GapPolicy(**latest.workflow_context["policy"])
     context, decision, _ = _read_snapshot(
         db, run=run, plan=plan, search_iteration=latest.search_iteration, policy=policy,
     )
     if (
         content_hash(context) != latest.input_fingerprint
-        or latest.evidence_ids != [item["id"] for item in context["evidence"]]
-        or latest.next_action != decision.next_action
+        or latest.assessment.evidence_ids != [UUID(item["id"]) for item in context["evidence"]]
+        or latest.assessment.next_action != decision.next_action
     ):
         raise GapCheckConflict("gap_assessment_stale")
+    return latest

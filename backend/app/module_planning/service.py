@@ -8,6 +8,7 @@ from app.module_runs import service as runs
 from app.module_runs.domain import Run, RunRuleViolation, plan_ready_for_a1
 
 from . import repository
+from .schemas import PlanResponse
 from .agent import PlanningAgent, PlanningContext, PlanProposal
 from .domain import MaterializedPlan, Plan, PlanCriterion, PlanView
 
@@ -163,3 +164,9 @@ class PlanningService:
             except runs.RunNotFound:
                 raise PlanNotFound(f"Plan {plan_id} not found.") from None
             return _to_view(plan)
+
+
+def read_current_plan(db: Session, *, run_id: UUID) -> PlanResponse | None:
+    """Read the stored plan shape in the caller's authorized transaction."""
+    plan = repository.find_current_plan(db, run_id=run_id)
+    return PlanResponse.model_validate(plan) if plan is not None else None

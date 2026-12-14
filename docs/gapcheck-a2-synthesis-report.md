@@ -190,8 +190,79 @@ uv run pytest -q
 | 3. Nối Report | `module_report/service.py`, `domain.py`, `schemas.py` khi cần DTO nội bộ | `draft`/`reviewed` đọc lại được, refs và giới hạn đúng, version tăng khi scope mới và replay không tăng version. Có kiểm stale qua API hiện hữu. |
 | 4. Nối graph và nghiệm thu | `workflow/state.py`, `transitions.py`, `nodes.py`, `steps.py`, `graph.py`, test backend | Chạy hai nhánh ở mục 7 từ điểm vào thật, dừng A2 rồi resume qua DB. Ghi kết quả từng nhánh, SHA đã kiểm, schema revision và các ca nguồn thật chưa xác minh. |
 
-- [ ] A2 chỉ mở từ `proceed` còn hiệu lực, reviewer duyệt đúng snapshot và runner kiểm lại quyết định khi resume.
-- [ ] Synthesis dùng excerpt đã duyệt, kiểm membership và nguyên văn, và có readback của finding set hiện hành/stale.
-- [ ] Report dùng đúng assessment, snapshot/finding set nếu là reviewed, và giữ provenance, giới hạn và lịch sử version.
-- [ ] Schema/DB constraints, rollback, replay và kiểu JSON qua router thật đã được kiểm theo từng module.
-- [ ] Workflow kết thúc với report ID/version có thật hoặc dừng ở trạng thái chờ/lỗi truy vết được.
+- [x] A2 chỉ mở từ `proceed` còn hiệu lực, reviewer duyệt đúng snapshot và runner kiểm lại quyết định khi resume.
+- [x] Synthesis dùng excerpt đã duyệt, kiểm membership và nguyên văn, và có readback của finding set hiện hành/stale.
+- [x] Report dùng đúng assessment, snapshot/finding set nếu là reviewed, và giữ provenance, giới hạn và lịch sử version.
+- [x] Schema/DB constraints, rollback, replay và kiểu JSON qua router thật đã được kiểm theo từng module.
+- [x] Workflow kết thúc với report ID/version có thật hoặc dừng ở trạng thái chờ/lỗi truy vết được.
+
+### Kiểm chứng ngày 2026-12-14
+
+Thay đổi nằm trong working tree trên commit nền `375f237`. Database kiểm thử riêng `deep_research_gap_a2_test` đã nâng lên Alembic `6c392e18bc34` (head). Mốc này dùng schema hiện có.
+
+| Kịch bản | Kết quả trên PostgreSQL |
+| --- | --- |
+| `proceed` → A2 → `reviewed` | Lượt đầu dừng ở `waiting_a2`. API trả 409 khi yêu cầu tạo findings trong lúc A2 còn pending. Sau khi duyệt đúng snapshot, graph mới lấy lại A2 từ DB, ghi findings và report. Test gây lỗi ở Report sau khi ghi findings rồi xác nhận lần thử lại trả cùng `finding_id`. |
+| `create_draft` | API trả draft với đúng assessment và tham chiếu. Không phát sinh yêu cầu A2 hay tập findings trong run draft. Khi assessment mới có tập evidence rỗng, workflow tạo draft version mới và report cũ vẫn đọc được theo version. |
+| Phạm vi và replay | Hai nhánh giữ cùng report ID/version khi chạy lại với cùng đầu vào. Workflow trả `report_conflict` nếu API đã ghi thay đổi cùng phạm vi. Quyết định Screening include mới thay thế include cũ làm mất hiệu lực assessment. |
+| Giao dịch và tương thích | Hai kết nối PostgreSQL đồng thời lấy cùng A2 và cùng report version. Lỗi tạo snapshot mới rollback cập nhật supersede của yêu cầu cũ. Snapshot workflow đời trước vẫn đọc và duyệt với digest gốc khi Gap còn hiệu lực. |
+
+Các ID dưới đây lấy từ hai lượt fixture đi qua `run_workflow()` và router API. Test rollback dữ liệu khi kết thúc.
+
+| Artifact | Nhánh reviewed | Nhánh draft |
+| --- | --- | --- |
+| Run | `7fd6d6ac-e9d4-4119-aa9d-d08afd0977bd` | `b850600b-e66a-4068-b5b2-9a3fdc4c02ea` |
+| Yêu cầu A1 | `6989d325-19d6-407b-852f-6b1719405d94` | `5f2ee2ca-1528-4d3f-b298-ab21556665c4` |
+| Gap assessment | `c7056706-f19f-4e9f-942d-32850cb08124` | `b2f7500e-b252-4fb6-893a-8512dbc7ce65` |
+| Yêu cầu A2 | `ce859a64-2278-46b6-be7e-6dd5c35152cd` | — |
+| Snapshot A2 | `86119eb3-5df8-4cdd-86bf-32838c104bd7` | — |
+| Finding set | `179bb13d-dbd0-403e-aca4-a9b28fd4b189` | — |
+| Report version 1 | `a1cf7c93-33ec-4700-9521-c19421061c28` | `f201a45d-6a58-4c74-af09-335fdd815b14` |
+
+Bộ kiểm thử cuối cùng chạy bằng `python -m pytest -q` từ `backend/` với Python trong `.venv` và database kiểm thử riêng. Kết quả **127 test và 30 subtest đạt**. Hai kịch bản fixture ở trên cũng chạy riêng qua `test_runs_api.py -k workflow_gap_check` và cả hai đều đạt.
+
+### Lượt chạy với nguồn và LLM thật
+
+- Run `b0134cc3-4113-4c7f-8f01-d97d1b15aa83` kiểm tra một câu hỏi kỹ thuật về cơ chế attention trong bài *Attention Is All You Need*. Groq sinh plan `68909f8c-dde3-43d9-9418-749f8a8789df`. Duyệt A1 cho mục đích kiểm thử qua yêu cầu `1cb75ff5-88ca-474b-a668-58a927350780` và snapshot `7cb80e63-bd03-435a-b70a-885003d5b883`.
+- Europe PMC và arXiv đều có lượt Search thành công. Run cũng gặp `timeout` và arXiv trả `rate_limited`. Sau khi chạy tiếp từ DB, Search trả `partial`.
+- Lần tiếp tục cuối dừng ở Screening với `screening_failed`. Log ghi `proposal_rejected` ở một số candidate và `llm_rate_limited` từ Groq. Lượt này chưa tới Reading hoặc tạo assessment, A2, findings hay report. Kiểm chứng với nguồn thật cho chuỗi Gap Check → A2 → Report vẫn còn mở.
+
+#### Tiếp tục run sau khi cấu hình ba key Groq
+
+- Tiếp tục cùng run `b0134cc3-4113-4c7f-8f01-d97d1b15aa83` từ PostgreSQL qua `ServiceSteps.from_groq()`. Search giữ trạng thái `partial`. Screening dùng `GROQ_API_KEY2` và xử lý 96 candidate còn thiếu quyết định trong tổng số 100.
+- Lượt đầu giãn cách 2,5 giây vẫn gặp HTTP 429. Sau các lần thử theo `Retry-After`, PostgreSQL có thêm hai quyết định Screening. Lượt tiếp dùng khoảng cách tối thiểu 4 giây và chờ theo thông tin hạn mức token Groq trả về. Hai vòng hoàn tất không ghi nhận 429, nhưng một số kết quả HTTP 200 bị Screening từ chối với `proposal_rejected`.
+- PostgreSQL ghi nhận **74/100 candidate đã có quyết định, 26 candidate còn chờ**. Dừng vòng thử bổ sung vì các lỗi proposal tiếp tục lặp lại. Đọc lại DB xác nhận chưa có Reading evidence, Gap assessment, yêu cầu A2, tập findings hay report cho run này.
+
+#### Chạy lại với prompt `screening.v2`
+
+- Tiếp tục cùng run từ 26 candidate còn chờ. Groq và prompt mới xử lý đủ 26 candidate, gồm 10 `exclude`, 15 `uncertain` và 1 `include`. PostgreSQL xác nhận **100/100 candidate đã có quyết định**. Workflow trả `screening_status="completed"` và chuyển sang Reading.
+- Reading lưu thành công một kết quả với hai trích đoạn đã kiểm tra nguồn. Sau đó, workflow dừng ở candidate `0399813c-e488-4bff-a305-1c0788e5987b` với `reading_failed` và `llm_request_too_large`. Candidate là bài *Attention Is All You Need for Chinese Word Segmentation* (arXiv:1910.14537).
+- Tái hiện lỗi trên PDF thật bằng cách chạy riêng bước chia đầu vào, trước lời gọi Groq. Đoạn `p3` dài 4.741 byte. Khi đưa nguyên đoạn vào cùng prompt, schema và ngữ cảnh Reading, yêu cầu vượt mức 6.500 byte. Sau lỗi, DB còn 65 candidate chờ Reading và chưa có Gap assessment, A2, tập findings hay report.
+
+#### Kiểm chứng chia đoạn PDF trong Reading
+
+- Reading giữ nguyên trang PDF làm vị trí truy vết. Khi chuẩn bị đầu vào cho Groq, backend chia trang thành đoạn nhỏ theo ngắt đoạn, câu hoặc từ khi có thể. Mỗi lô được tính theo byte UTF-8, bao gồm prompt và schema.
+- Với PDF arXiv:1910.14537 của candidate `0399813c-e488-4bff-a305-1c0788e5987b`, 11 trang tạo 33 đoạn và 14 lô đầu vào. Trang 3 tách thành 3 đoạn. Lô lớn nhất là **6.335 byte** dưới ngưỡng **6.500 byte**. Lỗi `llm_request_too_large` trước đây không tái hiện trong hai lượt thử.
+- Hai lượt đọc lại tài liệu dừng ở kiểm tra trích dẫn `ProposalRejected`. Lần thử có ghi chi tiết xác nhận Groq gửi trích dẫn không khớp nguyên văn với đoạn `p3-part-3`. Giao dịch chưa lưu kết quả hoặc evidence mới cho candidate này.
+- Bộ kiểm thử PostgreSQL đạt **131 test và 30 subtest**, gồm kiểm tra đoạn PDF dài, văn bản Unicode, ngân sách yêu cầu và ánh xạ trích dẫn về trang gốc.
+
+#### Kiểm chứng Reading chọn ID đoạn nguồn
+
+- Prompt `reading.v5` yêu cầu Groq chọn từ một đến ba ID đoạn liên tiếp trong cùng passage và chỉ định câu hỏi con. Backend kiểm các ID theo đúng lô đã gửi rồi cắt nguyên văn theo vị trí trong đoạn nguồn. Nếu ID sai hoặc các đoạn không liên tiếp, agent yêu cầu sửa một lần. Đề xuất vẫn sai làm Reading dừng; chỉ lưu thiếu evidence khi model trả kết quả hợp lệ.
+- Đọc lại đúng PDF arXiv:1910.14537 của candidate `0399813c-e488-4bff-a305-1c0788e5987b` bằng nguồn thật và Groq. Reading chia 11 trang thành 34 đoạn và 21 lô đầu vào, lô lớn nhất 6.481 byte theo phép tính có dự phòng prompt sửa phản hồi. Groq trả HTTP 200 cho cả 37 lượt gọi gồm đọc và đối chiếu giữa các trang.
+- PostgreSQL ghi kết quả `3f6b8f57-7f5c-46be-b234-21ce474f916f` với trạng thái `completed` và 10 trích đoạn `source_verified` ở các trang 2, 3, 4, 5 và 9. Ví dụ trích đoạn trang 3 có ID `9fdec2b2-cfbe-442d-be27-65a14425bff2`. Kết quả xác nhận khớp trang nguồn. Lượt này kiểm thử riêng candidate từng gây lỗi.
+- Bộ kiểm thử PostgreSQL đạt **132 test và 30 subtest**. Test bao gồm chọn nhiều đoạn liên tiếp, yêu cầu sửa ID sai, từ chối ID ngoài lô và đọc lại trích đoạn theo locator PDF.
+
+#### Kiểm thử nguồn thật với đúng bài gốc arXiv:1706.03762
+
+- Tạo run riêng `16cc6b56-dac3-49b3-a5a0-3c0b3e6978db` trong database kiểm thử. Groq tạo plan `b56b691b-2487-4933-99c2-c10681995dce` với một câu hỏi con và một truy vấn arXiv giới hạn ở bài gốc *Attention Is All You Need*. A1 `38cfe726-50c0-41f6-bd8b-d44fd23eb49f` được duyệt cho lượt kiểm thử kỹ thuật.
+- Search gọi arXiv một lần thành công và trả đúng một candidate `1033edf1-93e2-4f18-bf9d-ea5388f9f17f`. Screening `screening.v2` lưu `include`. Reading `reading.v5` dùng PDF arXiv thật và Groq, lưu kết quả `24b102c2-c666-4d8e-9716-3ebfbdd75839` và 7 trích đoạn `source_verified` ở các trang 1, 2, 3, 4, 5 và 10. SHA-256 của PDF là `bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697`.
+- Gap assessment `6d61549a-388c-4d22-bbf4-e7da11a19f12` có coverage `1.0` trên một câu hỏi con và action `proceed`. Đối chiếu mâu thuẫn vẫn là `not_evaluated`. Workflow dừng ở `waiting_a2`, với yêu cầu A2 `a6b975e5-9ef0-4f2d-ae47-ffe06b4c2ff3` và evidence snapshot `452f4170-3331-491c-840e-19c5e7338065`.
+- Tạo runner mới và chạy lại từ PostgreSQL. Workflow trả cùng A2 và snapshot; bảng Search vẫn có đúng một attempt và Groq không nhận thêm yêu cầu. DB chưa có finding set hoặc report vì A2 đang pending.
+
+#### Hoàn tất A2 → Synthesis → Report trên cùng run
+
+- Sau khi người dùng duyệt snapshot `452f4170-3331-491c-840e-19c5e7338065`, API quyết định A2 trả HTTP 200 với decision ID `e8c7860f-7688-46eb-81b0-ef4488e1b0ee`, trạng thái `approved`.
+- Runner mới tiếp tục từ PostgreSQL và trả `workflow_outcome="completed"`. Finding set `1073a868-92e8-4779-b879-2b50b5d143c3` và report `ede2fde7-0c71-4552-987b-8fb0b9332c93` phiên bản 1 (`reviewed`) đều đọc lại qua API với HTTP 200.
+- Report có 7 findings nguyên văn khớp snapshot A2 và 7 tham chiếu có đúng URL, hash và locator ở các trang 1, 2, 3, 4, 5 và 10. Chạy lại với runner mới trả cùng ID findings và report/version, không tăng số lần Search hoặc gọi Groq.
+- Lượt này xác minh nhánh `reviewed` với nguồn arXiv thật trong phạm vi một bài. Report ghi giới hạn `contradiction_review=not_evaluated`.

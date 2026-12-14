@@ -39,7 +39,7 @@ def test_screening_agent_only_sends_screening_data():
 
     assert result.output.decision == "include"
     request, = llm.requests
-    assert request.prompt_version == "screening.v1"
+    assert request.prompt_version == "screening.v2"
     assert json.loads(request.data) == {
         "title": ctx.title, "abstract": ctx.abstract,
         "criteria": [{"id": "custom:7", "text": "Relevant criterion"}],
